@@ -315,7 +315,19 @@ export default function App() {
 
       {/* Game Shell Overlays */}
       {hud && hud.phase === 'title' && (
-        <TitleOverlay onStart={() => engineRef.current?.startGame()} />
+        <TitleOverlay
+          authUser={authUser}
+          authBusy={authBusy}
+          authError={authError}
+          onStart={() => engineRef.current?.startGame()}
+          onSignInAndEnter={async () => {
+            await handleSignIn();
+            if (firebaseUserRef.current) {
+              engineRef.current?.startGame();
+              setShowPlayerModal(true);
+            }
+          }}
+        />
       )}
 
       {hud && hud.phase !== 'title' && (

@@ -696,15 +696,16 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                   : 'Sign in with Google to add your AI & Home Zone (P)'
               }
               aria-label="Players and Home Zones"
-              className={`p-2 rounded-lg transition-colors cursor-pointer ${
+              className={`flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 showPlayerModal
                   ? 'bg-[#e5a94c] text-[#151410]'
                   : authUser
                     ? 'bg-[#25382e] text-[#9ee0b1] hover:bg-[#2f473b]'
-                    : 'text-[#c9c5b8] hover:bg-[#f3f1ea]/10 hover:text-white'
+                    : 'bg-[#232a26] text-[#f3f1ea] hover:bg-[#2f3833]'
               }`}
             >
-              <Users className="w-3.5 h-3.5" />
+              <Users className="w-3.5 h-3.5 shrink-0" />
+              <span>{authUser ? 'Zones' : 'Sign In'}</span>
             </button>
 
             <button

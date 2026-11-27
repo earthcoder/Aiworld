@@ -1,10 +1,22 @@
 import React from 'react';
+import { LogIn, UserCheck } from 'lucide-react';
+import type { AuthUserInfo } from '../game/types';
 
 interface TitleOverlayProps {
+  authUser: AuthUserInfo | null;
+  authBusy: boolean;
+  authError: string | null;
   onStart: () => void;
+  onSignInAndEnter: () => Promise<void>;
 }
 
-export const TitleOverlay: React.FC<TitleOverlayProps> = ({ onStart }) => {
+export const TitleOverlay: React.FC<TitleOverlayProps> = ({
+  authUser,
+  authBusy,
+  authError,
+  onStart,
+  onSignInAndEnter,
+}) => {
   return (
     <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-8 sm:p-12">
       {/* Soft top-to-bottom readability scrim without backdrop-filter */}
@@ -73,11 +85,11 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({ onStart }) => {
         </div>
 
         <p className="text-base sm:text-lg text-[#e0dcd0] leading-relaxed mb-8 max-w-md">
-          A living valley synced to your local timezone and real-world weather—where an autonomous
-          survivor forages, spends hours building shelter, and keeps living even while you are away.
+          A living valley synced to your local timezone and real-world weather—where autonomous
+          residents forage, build shelters, trade, form families, and keep living while you are away.
         </p>
 
-        <div className="pointer-events-auto flex items-center gap-4">
+        <div className="pointer-events-auto flex flex-wrap items-center gap-3">
           <button
             type="button"
             onClick={onStart}
@@ -85,13 +97,39 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({ onStart }) => {
           >
             Enter World
           </button>
-          <span className="text-xs text-[#c7c3b7]">Press Enter or Space</span>
+
+          {authUser ? (
+            <button
+              type="button"
+              onClick={onStart}
+              className="flex items-center gap-2 px-4 py-3.5 rounded-xl bg-[#1a2921]/92 hover:bg-[#22362b] border border-[#56b870]/35 text-[#c8f0d4] font-medium text-sm transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <UserCheck className="w-4 h-4 text-[#7fd49c]" />
+              <span>Signed in as {authUser.displayName}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={authBusy}
+              onClick={() => void onSignInAndEnter()}
+              className="flex items-center gap-2 px-5 py-3.5 rounded-xl bg-[#19201d]/92 hover:bg-[#232d28] disabled:opacity-60 border border-[#f3f1ea]/18 text-[#f3f1ea] font-medium text-sm transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <LogIn className="w-4 h-4 text-[#e5b869]" />
+              <span>{authBusy ? 'Signing in…' : 'Sign in with Google'}</span>
+            </button>
+          )}
         </div>
+
+        {authError && (
+          <div className="pointer-events-auto mt-3 max-w-md rounded-lg bg-[#3a1f1f]/95 border border-[#ef857d]/35 px-3 py-2 text-xs text-[#f5b4af]">
+            {authError}
+          </div>
+        )}
       </div>
 
       {/* Single flat control-hint line */}
       <div className="relative z-10 text-xs text-[#c9c5b8] tracking-wide">
-        Drag Orbit · Scroll Zoom · 1–7 Powers · H Toggle HUD · Space Pause
+        Drag Orbit · Scroll Zoom · 1–7 Powers · P Sign In & Zones · [ ] Switch Residents · Space Pause
       </div>
     </div>
   );

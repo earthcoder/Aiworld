@@ -6,6 +6,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { GodTool, LiveWeatherPayload, WeatherMode } from './src/game/types';
+import { verifyFirebaseIdToken, type VerifiedFirebaseUser } from './src/server/firebaseAuthVerify';
 import { fetchRealMapProfile } from './src/server/realMapService';
 import { ServerWorldSimulation } from './src/server/worldSimulation';
 
@@ -472,6 +473,7 @@ async function createServer() {
     worldSim.setConnectedObservers(wss.clients.size);
     const visitorIp = extractClientIp(req as unknown as express.Request);
     let lastPowerMs = 0;
+    let wsAuth: VerifiedFirebaseUser | null = null;
 
     // Immediately send full authoritative world state on connect/reconnect
     ws.send(JSON.stringify({ type: 'world:init', state: worldSim.getSnapshot() }));
@@ -479,11 +481,38 @@ async function createServer() {
     ws.on('message', async (rawData) => {
       try {
         const text = typeof rawData === 'string' ? rawData : rawData.toString('utf8');
-        if (text.length > 8192) return;
+        if (text.length > 12288) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
         if (!msg || typeof msg.type !== 'string') return;
 
         switch (msg.type) {
+          case 'auth:token': {
+            const token = typeof msg.token === 'string' ? msg.token : '';
+            if (!token) {
+              wsAuth = null;
+              ws.send(JSON.stringify({ type: 'auth:signedOut' }));
+              break;
+            }
+            const verified = await verifyFirebaseIdToken(token);
+            if (verified) {
+              wsAuth = verified;
+              ws.send(
+                JSON.stringify({
+                  type: 'auth:ok',
+                  user: { uid: verified.uid, displayName: verified.displayName },
+                })
+              );
+            } else {
+              wsAuth = null;
+              ws.send(
+                JSON.stringify({
+                  type: 'auth:error',
+                  error: 'Could not verify Google sign-in session.',
+                })
+              );
+            }
+            break;
+          }
           case 'god:power': {
             const now = Date.now();
             if (now - lastPowerMs < 120) return; // basic flood guard
@@ -492,7 +521,88 @@ async function createServer() {
             const x = Number(msg.x);
             const z = Number(msg.z);
             if (!VALID_GOD_TOOLS.has(tool) || !Number.isFinite(x) || !Number.isFinite(z)) return;
-            worldSim.applyGodPower(tool, x, z);
+            const res = worldSim.applyGodPower(tool, x, z, wsAuth?.uid ?? null);
+            if (!res.allowed && res.ownerName) {
+              ws.send(
+                JSON.stringify({
+                  type: 'world:fx',
+                  fx: { type: 'zone_denied', x, z, ownerName: res.ownerName },
+                })
+              );
+            }
+            break;
+          }
+          case 'player:spawnSurvivor': {
+            if (!wsAuth) {
+              ws.send(
+                JSON.stringify({
+                  type: 'player:actionResult',
+                  action: 'spawnSurvivor',
+                  ok: false,
+                  error: 'Sign in with Google first to add your own AI resident.',
+                })
+              );
+              break;
+            }
+            const survivorName = typeof msg.survivorName === 'string' ? msg.survivorName : '';
+            const tunicColor = typeof msg.tunicColor === 'string' ? msg.tunicColor : '#4c7a52';
+            const zoneLabel = typeof msg.zoneLabel === 'string' ? msg.zoneLabel : undefined;
+            const x = typeof msg.x === 'number' && Number.isFinite(msg.x) ? msg.x : undefined;
+            const z = typeof msg.z === 'number' && Number.isFinite(msg.z) ? msg.z : undefined;
+            const result = worldSim.spawnPlayerSurvivor({
+              uid: wsAuth.uid,
+              displayName: wsAuth.displayName,
+              survivorName,
+              tunicColor,
+              zoneLabel,
+              x,
+              z,
+            });
+            ws.send(
+              JSON.stringify({
+                type: 'player:actionResult',
+                action: 'spawnSurvivor',
+                ok: result.ok,
+                error: result.error,
+                survivorId: result.survivor?.id,
+                zone: result.zone,
+              })
+            );
+            break;
+          }
+          case 'zone:claim': {
+            if (!wsAuth) {
+              ws.send(
+                JSON.stringify({
+                  type: 'player:actionResult',
+                  action: 'claimZone',
+                  ok: false,
+                  error: 'Sign in with Google first to claim a Home Zone.',
+                })
+              );
+              break;
+            }
+            const label = typeof msg.label === 'string' ? msg.label : `${wsAuth.displayName}'s Zone`;
+            const color = typeof msg.color === 'string' ? msg.color : '#e5a94c';
+            const x = Number(msg.x);
+            const z = Number(msg.z);
+            const result = worldSim.claimOrMoveHomeZone({
+              uid: wsAuth.uid,
+              displayName: wsAuth.displayName,
+              label,
+              color,
+              x,
+              z,
+            });
+            ws.send(
+              JSON.stringify({
+                type: 'player:actionResult',
+                action: 'claimZone',
+                ok: result.ok,
+                error: result.error,
+                zone: result.zone,
+              })
+            );
             break;
           }
           case 'world:speed': {

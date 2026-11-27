@@ -16,7 +16,7 @@ const MAX_CACHE_ENTRIES = 64;
 
 const OSM_MAP_API_URL = 'https://api.openstreetmap.org/api/0.6/map.json';
 const OPEN_METEO_ELEVATION_URL = 'https://api.open-meteo.com/v1/elevation';
-const USER_AGENT = 'HearthvaleGame/1.0 (https://github.com/earthcoder/Hearthvale)';
+const USER_AGENT = 'HearthvaleGame/1.0 (https://github.com/earthcoder/Aiworld)';
 
 interface CachedProfile {
   expiresAt: number;

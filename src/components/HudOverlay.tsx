@@ -4,6 +4,8 @@ import {
   BookOpen,
   Box,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   CloudLightning,
   CloudRain,
@@ -12,6 +14,7 @@ import {
   Eye,
   Flame,
   Hammer,
+  Heart,
   LocateFixed,
   Lock,
   Map as MapIcon,
@@ -21,29 +24,38 @@ import {
   Play,
   Radio,
   RotateCcw,
+  Shield,
+  ShieldAlert,
   Snowflake,
   Sparkles,
   Sprout,
   Sun,
   Trees,
   Unlock,
+  Users,
   Volume2,
   VolumeX,
   X,
   Zap,
 } from 'lucide-react';
-import type { GodTool, HudSnapshot, WeatherMode } from '../game/types';
+import type { AuthUserInfo, GodTool, HudSnapshot, WeatherMode } from '../game/types';
 import { GlobalClimateMonitor } from './GlobalClimateMonitor';
 import { RealMapMinimap } from './RealMapMinimap';
 
 interface HudOverlayProps {
   hud: HudSnapshot;
+  authUser: AuthUserInfo | null;
+  showPlayerModal: boolean;
   dockHidden: boolean;
   showClimate: boolean;
   showMinimap: boolean;
   onToggleDock: () => void;
   onToggleClimate: () => void;
   onToggleMinimap: () => void;
+  onTogglePlayerModal: () => void;
+  onSelectSurvivor: (id: string) => void;
+  onCycleSurvivor: (delta: number) => void;
+  onCancelPlacement: () => void;
   onSelectTool: (tool: GodTool) => void;
   onSelectWeather: (mode: WeatherMode) => void;
   onSetSpeed: (speed: number) => void;
@@ -90,23 +102,33 @@ const SPEED_ITEMS: { value: number; label: string; title: string }[] = [
   { value: 600, label: '600x', title: '600x Time-Lapse (1 sec = 10 min)' },
 ];
 
-function meterColor(value: number, kind: 'health' | 'hunger' | 'warmth' | 'energy' | 'mood'): string {
+function meterColor(
+  value: number,
+  kind: 'health' | 'hunger' | 'warmth' | 'energy' | 'mood' | 'social'
+): string {
   if (value <= 25) return 'bg-[#e05252]';
   if (kind === 'health') return 'bg-[#56b870]';
   if (kind === 'hunger') return 'bg-[#d99b43]';
   if (kind === 'warmth') return 'bg-[#e07c4a]';
   if (kind === 'energy') return 'bg-[#5b9bd5]';
+  if (kind === 'social') return 'bg-[#d97aa6]';
   return 'bg-[#a68ad9]';
 }
 
 export const HudOverlay: React.FC<HudOverlayProps> = ({
   hud,
+  authUser,
+  showPlayerModal,
   dockHidden,
   showClimate,
   showMinimap,
   onToggleDock,
   onToggleClimate,
   onToggleMinimap,
+  onTogglePlayerModal,
+  onSelectSurvivor,
+  onCycleSurvivor,
+  onCancelPlacement,
   onSelectTool,
   onSelectWeather,
   onSetSpeed,
@@ -301,19 +323,74 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
           <span className="truncate">{displayCondition}</span>
         </div>
 
-        {/* Survivor identity, stage & autonomous task */}
-        <div className="flex items-baseline gap-2 text-sm mb-1">
-          <span
-            className="font-semibold text-[#f7f4ec] whitespace-nowrap"
-            style={{ fontFamily: 'var(--font-display)' }}
-          >
-            {s.name}
-          </span>
-          <span className="text-xs text-[#9c998d]" aria-hidden="true">·</span>
-          <span className="text-xs text-[#e5b869] whitespace-nowrap">{s.stageName}</span>
-          <span className="text-xs text-[#9c998d]" aria-hidden="true">·</span>
-          <span className="text-xs text-[#d6d2c6] truncate">{s.actionLabel}</span>
+        {/* Resident switcher, identity, stage & autonomous task */}
+        <div className="flex items-center justify-between gap-2 text-sm mb-1">
+          <div className="flex items-center gap-1.5 min-w-0">
+            {hud.survivorsSummary.length > 1 && (
+              <button
+                type="button"
+                onClick={() => onCycleSurvivor(-1)}
+                title="Previous resident ([)"
+                aria-label="Previous resident"
+                className="p-0.5 rounded bg-[#232a26] hover:bg-[#313b35] text-[#c8c4b8] hover:text-white cursor-pointer shrink-0"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+            )}
+            <span
+              className="w-2.5 h-2.5 rounded-sm shrink-0 border border-white/25"
+              style={{ backgroundColor: s.tunicColor }}
+            />
+            <span
+              className="font-semibold text-[#f7f4ec] whitespace-nowrap"
+              style={{ fontFamily: 'var(--font-display)' }}
+            >
+              {s.name}
+            </span>
+            {hud.survivorsSummary.length > 1 && (
+              <>
+                <span className="text-[11px] font-mono tabular-nums text-[#9c998d] shrink-0">
+                  {Math.max(
+                    1,
+                    hud.survivorsSummary.findIndex((item) => item.id === hud.selectedSurvivorId) + 1
+                  )}
+                  /{hud.survivorsSummary.length}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onCycleSurvivor(1)}
+                  title="Next resident (])"
+                  aria-label="Next resident"
+                  className="p-0.5 rounded bg-[#232a26] hover:bg-[#313b35] text-[#c8c4b8] hover:text-white cursor-pointer shrink-0"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </>
+            )}
+            <span className="text-xs text-[#9c998d]" aria-hidden="true">·</span>
+            <span className="text-xs text-[#e5b869] whitespace-nowrap">{s.stageName}</span>
+            <span className="text-xs text-[#9c998d]" aria-hidden="true">·</span>
+            <span className="text-xs text-[#d6d2c6] truncate">{s.actionLabel}</span>
+          </div>
         </div>
+
+        {/* Partner / Player-Owner subtle metadata row */}
+        {(s.partnerName || s.ownerName) && (
+          <div className="flex items-center gap-3 text-[11px] text-[#b9b6aa] mb-1">
+            {s.partnerName && (
+              <span className="flex items-center gap-1 text-[#efb3c8]">
+                <Heart className="w-3 h-3 shrink-0" />
+                <span>Partner: {s.partnerName}</span>
+              </span>
+            )}
+            {s.ownerName && (
+              <span className="flex items-center gap-1 text-[#9ee0b1] truncate">
+                <Shield className="w-3 h-3 shrink-0" />
+                <span className="truncate">Added by {s.ownerName}</span>
+              </span>
+            )}
+          </div>
+        )}
 
         {/* Autonomous thought line */}
         <p className="text-xs text-[#a9a69a] leading-snug line-clamp-1 mb-2">
@@ -329,7 +406,7 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
         )}
 
         {/* Compact Vital Meters with explicit labels & tabular numbers */}
-        <div className="grid grid-cols-5 gap-2 mb-2">
+        <div className="grid grid-cols-6 gap-1.5 mb-2">
           {(
             [
               { key: 'health', label: 'Health', val: s.needs.health },
@@ -337,10 +414,11 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
               { key: 'warmth', label: 'Warmth', val: s.needs.warmth },
               { key: 'energy', label: 'Energy', val: s.needs.energy },
               { key: 'mood', label: 'Mood', val: s.needs.mood },
+              { key: 'social', label: 'Social', val: s.needs.social },
             ] as const
           ).map((m) => (
             <div key={m.key} className="min-w-0">
-              <div className="flex items-center justify-between text-[11px] mb-1">
+              <div className="flex items-center justify-between text-[10px] mb-1">
                 <span className="text-[#b3b0a4] truncate">{m.label}</span>
                 <span className="font-mono tabular-nums text-[#e6e2d6]">
                   {Math.round(m.val)}
@@ -369,10 +447,42 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
       </div>
 
       {/* ====================================================================
+          TOP-CENTER PLACEMENT MODE / PROTECTED HOME ZONE NOTICE
+          ==================================================================== */}
+      {hud.placementMode !== 'none' && (
+        <div className="pointer-events-auto fixed top-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-3 rounded-xl bg-[#131f19]/95 border border-[#56b870]/45 px-4 py-2 text-xs text-[#e8f5ec]">
+          <MapPin className="w-3.5 h-3.5 text-[#7fd49c] shrink-0" />
+          <span>
+            {hud.placementMode === 'spawn_agent'
+              ? 'Click an open spot on the valley map to place your AI resident & Home Zone'
+              : 'Click an open spot on the valley map to place your protected Home Zone'}
+          </span>
+          <button
+            type="button"
+            onClick={onCancelPlacement}
+            className="px-2 py-0.5 rounded-md bg-[#25332b] hover:bg-[#31443a] text-[#f3f1ea] font-medium cursor-pointer whitespace-nowrap"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+
+      {hud.placementMode === 'none' && hud.zoneNotice && (
+        <div className="pointer-events-none fixed top-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 rounded-xl bg-[#241b13]/95 border border-[#e5a94c]/45 px-3.5 py-2 text-xs text-[#f6d9a6]">
+          <ShieldAlert className="w-3.5 h-3.5 text-[#e5a94c] shrink-0" />
+          <span>{hud.zoneNotice}</span>
+        </div>
+      )}
+
+      {/* ====================================================================
           TOP-RIGHT COLLAPSIBLE REAL-WORLD MAP RADAR (Compact, Zero Blur)
           ==================================================================== */}
       {showMinimap && hud.mapData && (
-        <RealMapMinimap mapData={hud.mapData} onClose={onToggleMinimap} />
+        <RealMapMinimap
+          mapData={hud.mapData}
+          onClose={onToggleMinimap}
+          onSelectSurvivor={onSelectSurvivor}
+        />
       )}
 
       {/* ====================================================================
@@ -576,6 +686,26 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                 {spd.label}
               </button>
             ))}
+
+            <button
+              type="button"
+              onClick={onTogglePlayerModal}
+              title={
+                authUser
+                  ? `Players & Home Zones (${authUser.displayName}) (P)`
+                  : 'Sign in with Google to add your AI & Home Zone (P)'
+              }
+              aria-label="Players and Home Zones"
+              className={`p-2 rounded-lg transition-colors cursor-pointer ${
+                showPlayerModal
+                  ? 'bg-[#e5a94c] text-[#151410]'
+                  : authUser
+                    ? 'bg-[#25382e] text-[#9ee0b1] hover:bg-[#2f473b]'
+                    : 'text-[#c9c5b8] hover:bg-[#f3f1ea]/10 hover:text-white'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5" />
+            </button>
 
             <button
               type="button"

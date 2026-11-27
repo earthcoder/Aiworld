@@ -1,17 +1,35 @@
 import { useEffect, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
 import { HudOverlay } from './components/HudOverlay';
+import { PlayerZoneModal } from './components/PlayerZoneModal';
 import { TitleOverlay } from './components/TitleOverlay';
-import { HearthvaleEngine } from './game/engine';
-import type { GodTool, HudSnapshot, WeatherMode } from './game/types';
+import {
+  mirrorHomeZoneToFirestore,
+  signInWithGoogleAccount,
+  signOutAccount,
+  subscribeToAuth,
+  syncPlayerRecordsToFirestore,
+} from './firebase';
+import { HearthvaleEngine, type PlacementDraft } from './game/engine';
+import type { AuthUserInfo, GodTool, HudSnapshot, WeatherMode } from './game/types';
 
 export default function App() {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<HearthvaleEngine | null>(null);
+  const firebaseUserRef = useRef<User | null>(null);
+  const lastDraftRef = useRef<PlacementDraft | null>(null);
+
   const [hud, setHud] = useState<HudSnapshot | null>(null);
   const [dockHidden, setDockHidden] = useState(false);
   const [showClimate, setShowClimate] = useState(true);
   const [showMinimap, setShowMinimap] = useState(true);
+  const [showPlayerModal, setShowPlayerModal] = useState(false);
   const [webglLost, setWebglLost] = useState(false);
+
+  const [authUser, setAuthUser] = useState<AuthUserInfo | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Mount Three.js engine once in an isolated container so React UI never resets WebGL
   useEffect(() => {
@@ -25,9 +43,94 @@ export default function App() {
     );
     engineRef.current = engine;
 
+    engine.setPlayerActionListener((result) => {
+      if (result.ok) {
+        const msg =
+          result.action === 'spawnSurvivor'
+            ? 'Your AI resident and protected Home Zone have arrived in the valley!'
+            : 'Protected Home Zone updated!';
+        setActionFeedback({ ok: true, text: msg });
+
+        const fbUser = firebaseUserRef.current;
+        if (fbUser) {
+          if (result.zone) {
+            void mirrorHomeZoneToFirestore(fbUser, result.zone);
+          }
+          if (result.action === 'spawnSurvivor' && lastDraftRef.current) {
+            void syncPlayerRecordsToFirestore(fbUser, {
+              survivorName: lastDraftRef.current.survivorName,
+              tunicColor: lastDraftRef.current.tunicColor,
+            });
+          }
+        }
+      } else {
+        setActionFeedback({
+          ok: false,
+          text: result.error || 'Could not complete that action.',
+        });
+      }
+    });
+
+    // If auth resolved before engine mounted, push current token right away
+    const existingUser = firebaseUserRef.current;
+    if (existingUser) {
+      void existingUser
+        .getIdToken()
+        .then((token) => engine.setAuthSession(token, existingUser.uid))
+        .catch(() => {});
+    }
+
     return () => {
+      engine.setPlayerActionListener(undefined);
       engine.dispose();
       engineRef.current = null;
+    };
+  }, []);
+
+  // Subscribe to Firebase Google Auth state & keep server WebSocket ID token fresh
+  useEffect(() => {
+    let refreshTimer = 0;
+
+    const unsubscribe = subscribeToAuth((user) => {
+      window.clearInterval(refreshTimer);
+      firebaseUserRef.current = user;
+
+      if (!user) {
+        setAuthUser(null);
+        engineRef.current?.setAuthSession(null, null);
+        return;
+      }
+
+      const displayName = user.displayName || user.email?.split('@')[0] || 'Traveler';
+      setAuthUser({
+        uid: user.uid,
+        displayName,
+        email: user.email,
+        photoURL: user.photoURL,
+      });
+      setAuthError(null);
+
+      const syncToken = async (forceRefresh: boolean) => {
+        try {
+          const token = await user.getIdToken(forceRefresh);
+          engineRef.current?.setAuthSession(token, user.uid);
+        } catch {
+          // Will retry on next refresh or reconnect
+        }
+      };
+
+      void syncToken(false);
+      void syncPlayerRecordsToFirestore(user);
+
+      // Keep RS256 Firebase ID token fresh for long-running 24/7 sessions
+      refreshTimer = window.setInterval(() => {
+        void syncToken(true);
+      }, 45 * 60 * 1000);
+    });
+
+    return () => {
+      window.clearInterval(refreshTimer);
+      unsubscribe();
     };
   }, []);
 
@@ -47,7 +150,11 @@ export default function App() {
       }
 
       if (e.code === 'Escape') {
-        if (hud.inspected) {
+        if (hud.placementMode !== 'none') {
+          engine.cancelPlacementMode();
+        } else if (showPlayerModal) {
+          setShowPlayerModal(false);
+        } else if (hud.inspected) {
           engine.clearInspect();
         } else {
           engine.togglePause();
@@ -92,6 +199,15 @@ export default function App() {
         case 'g':
           setShowMinimap((prev) => !prev);
           break;
+        case 'p':
+          setShowPlayerModal((prev) => !prev);
+          break;
+        case '[':
+          engine.cycleSurvivor(-1);
+          break;
+        case ']':
+          engine.cycleSurvivor(1);
+          break;
         case 'f':
           engine.toggleFollow();
           break;
@@ -103,11 +219,62 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hud]);
+  }, [hud, showPlayerModal]);
 
   const handleSelectTool = (tool: GodTool) => engineRef.current?.setTool(tool);
   const handleSelectWeather = (mode: WeatherMode) => engineRef.current?.setWeatherMode(mode);
   const handleSetSpeed = (spd: number) => engineRef.current?.setSpeed(spd);
+
+  const handleSignIn = async () => {
+    setAuthBusy(true);
+    setAuthError(null);
+    setActionFeedback(null);
+    try {
+      await signInWithGoogleAccount();
+    } catch (err) {
+      const message =
+        err instanceof Error && err.message.includes('popup-closed')
+          ? 'Sign-in popup was closed before finishing.'
+          : err instanceof Error && err.message.includes('unauthorized-domain')
+            ? 'This domain is not yet added under Firebase Authentication Authorized Domains.'
+            : 'Google sign-in could not be completed. Please try again.';
+      setAuthError(message);
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    setAuthBusy(true);
+    setAuthError(null);
+    setActionFeedback(null);
+    try {
+      await signOutAccount();
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleStartSpawnPlacement = (draft: PlacementDraft) => {
+    lastDraftRef.current = draft;
+    setActionFeedback(null);
+    engineRef.current?.startPlacementMode('spawn_agent', draft);
+  };
+
+  const handleAutoSpawn = (draft: PlacementDraft) => {
+    lastDraftRef.current = draft;
+    setActionFeedback(null);
+    const sent = engineRef.current?.requestAutoSpawnSurvivor(draft);
+    if (!sent) {
+      setActionFeedback({ ok: false, text: 'Waiting for server connection — try again in a moment.' });
+    }
+  };
+
+  const handleStartZoneClaim = (draft: PlacementDraft) => {
+    lastDraftRef.current = draft;
+    setActionFeedback(null);
+    engineRef.current?.startPlacementMode('claim_zone', draft);
+  };
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-[#111513]">
@@ -115,7 +282,10 @@ export default function App() {
       <div
         ref={canvasMountRef}
         className={`absolute inset-0 w-full h-full ${
-          hud?.phase === 'playing' && hud.activeTool !== 'observe' ? 'cursor-crosshair' : 'cursor-grab'
+          hud?.phase === 'playing' &&
+          (hud.activeTool !== 'observe' || hud.placementMode !== 'none')
+            ? 'cursor-crosshair'
+            : 'cursor-grab'
         }`}
       />
 
@@ -151,12 +321,21 @@ export default function App() {
       {hud && hud.phase !== 'title' && (
         <HudOverlay
           hud={hud}
+          authUser={authUser}
+          showPlayerModal={showPlayerModal}
           dockHidden={dockHidden}
           showClimate={showClimate}
           showMinimap={showMinimap}
           onToggleDock={() => setDockHidden((v) => !v)}
           onToggleClimate={() => setShowClimate((v) => !v)}
           onToggleMinimap={() => setShowMinimap((v) => !v)}
+          onTogglePlayerModal={() => {
+            setActionFeedback(null);
+            setShowPlayerModal((v) => !v);
+          }}
+          onSelectSurvivor={(id) => engineRef.current?.selectSurvivor(id, true)}
+          onCycleSurvivor={(delta) => engineRef.current?.cycleSurvivor(delta)}
+          onCancelPlacement={() => engineRef.current?.cancelPlacementMode()}
           onSelectTool={handleSelectTool}
           onSelectWeather={handleSelectWeather}
           onSetSpeed={handleSetSpeed}
@@ -177,6 +356,25 @@ export default function App() {
               : Promise.resolve({ ok: false, message: 'World not ready' })
           }
           onToggleLocationLock={(locked) => engineRef.current?.setLocationLocked(locked)}
+        />
+      )}
+
+      {hud && hud.phase !== 'title' && showPlayerModal && (
+        <PlayerZoneModal
+          authUser={authUser}
+          authBusy={authBusy}
+          authError={authError}
+          actionFeedback={actionFeedback}
+          survivors={hud.survivorsSummary}
+          homeZones={hud.homeZones}
+          onSignIn={handleSignIn}
+          onSignOut={handleSignOut}
+          onStartSpawnPlacement={handleStartSpawnPlacement}
+          onAutoSpawn={handleAutoSpawn}
+          onStartZoneClaim={handleStartZoneClaim}
+          onFocusSurvivor={(id) => engineRef.current?.selectSurvivor(id, true)}
+          onFocusZone={(zone) => engineRef.current?.focusCameraAt(zone.x, zone.z)}
+          onClose={() => setShowPlayerModal(false)}
         />
       )}
     </div>

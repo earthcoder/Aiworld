@@ -924,6 +924,7 @@ export interface SurvivorRig {
   leftArm: THREE.Group;
   rightArm: THREE.Group;
   head: THREE.Group;
+  selectionHalo: THREE.Mesh;
   carryWood: THREE.Mesh;
   carryStone: THREE.Mesh;
   carryFood: THREE.Mesh;
@@ -935,11 +936,42 @@ export interface SurvivorRig {
     carry: 'none' | 'wood' | 'stone' | 'food',
     tool: 'none' | 'axe' | 'pickaxe' | 'hammer' | 'torch'
   ) => void;
+  setSelected: (selected: boolean) => void;
+  disposeCustom: () => void;
 }
 
-export function buildSurvivorRig(mats: SharedMaterialLibrary): SurvivorRig {
+export function buildSurvivorRig(
+  mats: SharedMaterialLibrary,
+  tunicColorHex?: string
+): SurvivorRig {
   const root = new THREE.Group();
   addContactShadow(root, 0.62, mats.contactShadow);
+
+  const customTunicMat =
+    tunicColorHex && /^#[0-9a-fA-F]{6}$/.test(tunicColorHex)
+      ? new THREE.MeshStandardMaterial({
+          color: new THREE.Color(tunicColorHex),
+          roughness: 0.85,
+          metalness: 0.02,
+        })
+      : null;
+  const tunicMat = customTunicMat ?? mats.clothBlue;
+
+  // Subtle selection ground ring when focused/selected
+  const haloGeo = new THREE.RingGeometry(0.62, 0.78, 24);
+  haloGeo.rotateX(-Math.PI / 2);
+  const haloMat = new THREE.MeshBasicMaterial({
+    color: tunicColorHex && /^#[0-9a-fA-F]{6}$/.test(tunicColorHex) ? tunicColorHex : '#e5b869',
+    transparent: true,
+    opacity: 0.82,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const selectionHalo = new THREE.Mesh(haloGeo, haloMat);
+  selectionHalo.position.y = 0.06;
+  selectionHalo.renderOrder = 2;
+  selectionHalo.visible = false;
+  root.add(selectionHalo);
 
   const bodyPivot = new THREE.Group();
   root.add(bodyPivot);
@@ -961,7 +993,7 @@ export function buildSurvivorRig(mats: SharedMaterialLibrary): SurvivorRig {
   bodyPivot.add(leftLeg, rightLeg);
 
   // Tunic torso + belt + cloak trim
-  const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.3, 0.68, 8), mats.clothBlue);
+  const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.3, 0.68, 8), tunicMat);
   torso.position.y = 0.88;
   bodyPivot.add(torso);
 
@@ -1017,7 +1049,7 @@ export function buildSurvivorRig(mats: SharedMaterialLibrary): SurvivorRig {
   const hatBrim = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.38, 0.05, 10), mats.leather);
   hatBrim.position.y = 0.17;
   head.add(hatBrim);
-  const hatCrown = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.3, 8), mats.clothBlue);
+  const hatCrown = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.3, 8), tunicMat);
   hatCrown.position.y = 0.33;
   head.add(hatCrown);
   bodyPivot.add(head);
@@ -1026,7 +1058,7 @@ export function buildSurvivorRig(mats: SharedMaterialLibrary): SurvivorRig {
   const makeArm = (x: number) => {
     const arm = new THREE.Group();
     arm.position.set(x, 1.15, 0);
-    const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.075, 0.42, 7), mats.clothBlue);
+    const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.075, 0.42, 7), tunicMat);
     sleeve.position.y = -0.2;
     arm.add(sleeve);
     const hand = new THREE.Mesh(new THREE.SphereGeometry(0.075, 7, 6), mats.skin);
@@ -1107,6 +1139,7 @@ export function buildSurvivorRig(mats: SharedMaterialLibrary): SurvivorRig {
     leftArm,
     rightArm,
     head,
+    selectionHalo,
     carryWood,
     carryStone,
     carryFood,
@@ -1115,5 +1148,14 @@ export function buildSurvivorRig(mats: SharedMaterialLibrary): SurvivorRig {
     toolHammer,
     toolTorch,
     setVisuals,
+    setSelected: (selected: boolean) => {
+      selectionHalo.visible = selected;
+    },
+    disposeCustom: () => {
+      customTunicMat?.dispose();
+      eyeMat.dispose();
+      haloGeo.dispose();
+      haloMat.dispose();
+    },
   };
 }

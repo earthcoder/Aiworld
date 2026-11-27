@@ -30,10 +30,10 @@ echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 
 ## 2. Copy or Clone Your Project & Configure `.env`
 
-Export/push this project from AI Studio to your GitHub repository (`https://github.com/earthcoder/Hearthvale`), then clone it onto your VPS:
+Export/push this project from AI Studio to your GitHub repository (`https://github.com/earthcoder/Aiworld`), then clone it onto your VPS:
 
 ```bash
-git clone https://github.com/earthcoder/Hearthvale.git ~/hearthvale
+git clone https://github.com/earthcoder/Aiworld.git ~/hearthvale
 cd ~/hearthvale
 npm install
 npm run build

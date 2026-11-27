@@ -1,6 +1,12 @@
 import fs from 'fs';
 import path from 'path';
-import { createInitialSurvivor, stepSurvivorAI } from '../game/ai';
+import {
+  createInitialSurvivor,
+  normalizeSurvivorState,
+  RESIDENT_TUNIC_PALETTE,
+  stepSurvivorAI,
+  SURVIVOR_NAMES,
+} from '../game/ai';
 import {
   findNearestWalkableSpot,
   getParkInfluenceAt,
@@ -14,6 +20,7 @@ import {
   STRUCTURE_BLUEPRINTS,
   type ChronicleEntry,
   type GodTool,
+  type HomeZone,
   type LiveWeatherPayload,
   type RealMapProfile,
   type ResourceKind,
@@ -30,6 +37,8 @@ const SECONDS_PER_DAY = 86400;
 const TICK_INTERVAL_MS = 250; // 4 Hz server simulation & broadcast tick
 const SAVE_INTERVAL_MS = 15_000;
 const WEATHER_REFRESH_MS = 10 * 60 * 1000;
+const DEFAULT_HOME_ZONE_RADIUS = 10.5;
+const MAX_ALIVE_SURVIVORS = 12;
 const ALLOWED_SPEEDS = new Set([0, 1, 60, 600]);
 const ALLOWED_WEATHER_MODES = new Set<WeatherMode>([
   'live',
@@ -63,7 +72,9 @@ interface PersistedServerWorld {
   coordsSource: 'manual' | 'gps' | 'auto';
   savedCoords: { lat: number; lng: number } | null;
   mapProfile?: RealMapProfile | null;
-  survivor: SurvivorState;
+  survivor?: SurvivorState;
+  survivors?: SurvivorState[];
+  homeZones?: HomeZone[];
   resources: WorldResource[];
   structures: WorldStructure[];
   chronicle: ChronicleEntry[];
@@ -134,7 +145,8 @@ export class ServerWorldSimulation {
   private idCounter = 1;
   private revision = 1;
   private connectedObservers = 0;
-  private survivor: SurvivorState = createInitialSurvivor(1);
+  private survivors: SurvivorState[] = [createInitialSurvivor(1)];
+  private homeZones: HomeZone[] = [];
   private resources: WorldResource[] = [];
   private structures: WorldStructure[] = [];
   private chronicle: ChronicleEntry[] = [];
@@ -178,7 +190,10 @@ export class ServerWorldSimulation {
           this.mapProfile.parks.length === 0);
       if (
         mapEmpty ||
-        Math.hypot(this.mapProfile!.lat - this.savedCoords.lat, this.mapProfile!.lng - this.savedCoords.lng) > 0.004
+        Math.hypot(
+          this.mapProfile!.lat - this.savedCoords.lat,
+          this.mapProfile!.lng - this.savedCoords.lng
+        ) > 0.004
       ) {
         void this.refreshMapProfileFromCoords(
           this.savedCoords.lat,
@@ -188,6 +203,10 @@ export class ServerWorldSimulation {
         );
       }
     }
+  }
+
+  private get primarySurvivor(): SurvivorState {
+    return this.survivors[0];
   }
 
   public start() {
@@ -222,15 +241,18 @@ export class ServerWorldSimulation {
   }
 
   public getHealthSummary() {
+    const primary = this.primarySurvivor;
     return {
       status: 'ok',
       day: this.day,
       locationName: this.locationName,
       weather: this.weather,
       temperatureC: this.computeCurrentTemperatureC(),
-      survivorName: this.survivor.name,
-      survivorAlive: this.survivor.alive,
-      structuresBuilt: this.survivor.structuresBuilt,
+      survivorName: primary.name,
+      survivorAlive: primary.alive,
+      survivorCount: this.survivors.filter((s) => s.alive).length,
+      homeZoneCount: this.homeZones.length,
+      structuresBuilt: this.structures.filter((st) => st.buildProgress >= 1 && st.kind !== 'gravestone').length,
       connectedObservers: this.connectedObservers,
       uptimeSec: Math.round((Date.now() - this.startedAtMs) / 1000),
     };
@@ -248,7 +270,6 @@ export class ServerWorldSimulation {
   }
 
   public setLocationLocked(locked: boolean) {
-    // Only allow locking once coordinates exist
     if (locked && !this.savedCoords) return;
     this.locationLocked = locked;
     if (locked && this.coordsSource === 'auto') {
@@ -287,7 +308,9 @@ export class ServerWorldSimulation {
       coordsSource: this.coordsSource,
       savedCoords: this.savedCoords,
       liveWeather: this.liveWeather,
-      survivor: this.survivor,
+      survivor: this.primarySurvivor,
+      survivors: this.survivors,
+      homeZones: this.homeZones,
       resources: this.resources,
       structures: this.structures,
       chronicle: this.chronicle,
@@ -298,6 +321,239 @@ export class ServerWorldSimulation {
       base.mapProfile = this.mapProfile;
     }
     return base;
+  }
+
+  // =========================================================================
+  // HOME ZONE TERRITORY PROTECTION & PLAYER AGENT SPAWNING
+  // =========================================================================
+
+  /**
+   * Returns a blocking HomeZone if `(x, z)` (with optional blast margin) falls
+   * inside another player's protected territory.
+   */
+  public getBlockingHomeZone(
+    x: number,
+    z: number,
+    actorUid: string | null,
+    margin = 0
+  ): HomeZone | null {
+    for (const zone of this.homeZones) {
+      if (actorUid && zone.ownerUid === actorUid) continue;
+      if (Math.hypot(x - zone.x, z - zone.z) <= zone.radius + margin) {
+        return zone;
+      }
+    }
+    return null;
+  }
+
+  private findOpenDistrictSpot(
+    preferredX?: number,
+    preferredZ?: number,
+    actorUid: string | null = null,
+    zoneRadius = DEFAULT_HOME_ZONE_RADIUS
+  ): { x: number; z: number } | null {
+    if (
+      typeof preferredX === 'number' &&
+      typeof preferredZ === 'number' &&
+      Number.isFinite(preferredX) &&
+      Number.isFinite(preferredZ)
+    ) {
+      const clampedDist = Math.hypot(preferredX, preferredZ);
+      if (
+        clampedDist <= PLAYABLE_RADIUS - 3 &&
+        isWalkable(preferredX, preferredZ) &&
+        !this.getBlockingHomeZone(preferredX, preferredZ, actorUid, zoneRadius - 2.5)
+      ) {
+        return {
+          x: Math.round(preferredX * 100) / 100,
+          z: Math.round(preferredZ * 100) / 100,
+        };
+      }
+      return null;
+    }
+
+    // Auto-pick a scenic walkable outer neighborhood well-spaced from existing residents & zones
+    for (let attempt = 0; attempt < 90; attempt++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = 10.5 + Math.random() * (PLAYABLE_RADIUS - 14.5);
+      const x = Math.cos(a) * r;
+      const z = Math.sin(a) * r;
+      if (!isWalkable(x, z)) continue;
+      if (this.getBlockingHomeZone(x, z, actorUid, zoneRadius - 2)) continue;
+      const minGap = attempt < 45 ? 11 : 7;
+      if (this.survivors.some((s) => s.alive && Math.hypot(s.homeX - x, s.homeZ - z) < minGap)) {
+        continue;
+      }
+      return { x: Math.round(x * 100) / 100, z: Math.round(z * 100) / 100 };
+    }
+    const safe = findNearestWalkableSpot(12, -10, 18);
+    return { x: Math.round(safe.x * 100) / 100, z: Math.round(safe.z * 100) / 100 };
+  }
+
+  public spawnPlayerSurvivor(params: {
+    uid: string;
+    displayName: string;
+    survivorName: string;
+    tunicColor: string;
+    zoneLabel?: string;
+    x?: number;
+    z?: number;
+  }): { ok: boolean; error?: string; survivor?: SurvivorState; zone?: HomeZone } {
+    const cleanName = params.survivorName.replace(/[^\p{L}\p{N} '-]/gu, '').trim().slice(0, 24);
+    if (!cleanName || cleanName.length < 2) {
+      return { ok: false, error: 'Enter a resident name (2–24 characters).' };
+    }
+    const color = /^#[0-9a-fA-F]{6}$/.test(params.tunicColor) ? params.tunicColor : '#4c7a52';
+    const existingOwned = this.survivors.find((s) => s.ownerUid === params.uid && s.alive);
+    if (existingOwned) {
+      return {
+        ok: false,
+        error: `You already have ${existingOwned.name} living in Hearthvale.`,
+      };
+    }
+    if (this.survivors.filter((s) => s.alive).length >= MAX_ALIVE_SURVIVORS) {
+      return { ok: false, error: 'The valley is currently at full population capacity.' };
+    }
+
+    const spot = this.findOpenDistrictSpot(params.x, params.z, params.uid, DEFAULT_HOME_ZONE_RADIUS);
+    if (!spot) {
+      return {
+        ok: false,
+        error: 'That spot is unwalkable or overlaps another player’s Home Zone.',
+      };
+    }
+
+    const prevGen = this.survivors
+      .filter((s) => s.ownerUid === params.uid)
+      .reduce((m, s) => Math.max(m, s.generation), 0);
+    const id = this.nextId('resident');
+    const newSurvivor = createInitialSurvivor(prevGen + 1, {
+      id,
+      name: cleanName,
+      x: spot.x,
+      z: spot.z,
+      tunicColor: color,
+      householdId: `hh_${params.uid}`,
+      ownerUid: params.uid,
+      ownerName: params.displayName.slice(0, 40),
+    });
+
+    this.survivors.push(newSurvivor);
+
+    // Automatically claim or move the player's protected Home Zone onto their new homestead
+    const cleanZoneLabel = (params.zoneLabel || `${cleanName}'s Homestead`)
+      .replace(/[^\p{L}\p{N} ''-]/gu, '')
+      .trim()
+      .slice(0, 32) || `${cleanName}'s Homestead`;
+
+    const zone = this.upsertHomeZoneInternal({
+      uid: params.uid,
+      ownerName: params.displayName.slice(0, 40),
+      label: cleanZoneLabel,
+      color,
+      x: spot.x,
+      z: spot.z,
+    });
+
+    this.addChronicle(
+      `${cleanName} (guided by ${params.displayName}) settled in Hearthvale and claimed ${zone.label}!`,
+      'milestone'
+    );
+    this.onFxBroadcast({ type: 'social', kind: 'partner', x: spot.x, z: spot.z });
+    this.commitAction();
+    return { ok: true, survivor: newSurvivor, zone };
+  }
+
+  public claimOrMoveHomeZone(params: {
+    uid: string;
+    displayName: string;
+    label: string;
+    color: string;
+    x: number;
+    z: number;
+  }): { ok: boolean; error?: string; zone?: HomeZone } {
+    if (!Number.isFinite(params.x) || !Number.isFinite(params.z)) {
+      return { ok: false, error: 'Invalid coordinates.' };
+    }
+    if (Math.hypot(params.x, params.z) > PLAYABLE_RADIUS - 3 || !isWalkable(params.x, params.z)) {
+      return { ok: false, error: 'Pick a dry, walkable spot inside the valley.' };
+    }
+    const blocking = this.getBlockingHomeZone(
+      params.x,
+      params.z,
+      params.uid,
+      DEFAULT_HOME_ZONE_RADIUS - 2.0
+    );
+    if (blocking) {
+      return {
+        ok: false,
+        error: `Too close to ${blocking.ownerName}’s protected Home Zone.`,
+      };
+    }
+
+    const cleanLabel =
+      params.label
+        .replace(/[^\p{L}\p{N} ''-]/gu, '')
+        .trim()
+        .slice(0, 32) || `${params.displayName}'s Zone`;
+    const color = /^#[0-9a-fA-F]{6}$/.test(params.color) ? params.color : '#e5a94c';
+
+    const zone = this.upsertHomeZoneInternal({
+      uid: params.uid,
+      ownerName: params.displayName.slice(0, 40),
+      label: cleanLabel,
+      color,
+      x: Math.round(params.x * 100) / 100,
+      z: Math.round(params.z * 100) / 100,
+    });
+
+    // Update player's own AI home anchor if they have one
+    for (const s of this.survivors) {
+      if (s.ownerUid === params.uid && s.alive) {
+        s.homeX = zone.x;
+        s.homeZ = zone.z;
+      }
+    }
+
+    this.addChronicle(
+      `${params.displayName} claimed protected Home Zone "${zone.label}".`,
+      'blessing'
+    );
+    this.onFxBroadcast({ type: 'spawn', kind: 'crate', x: zone.x, z: zone.z, blessed: true });
+    this.commitAction();
+    return { ok: true, zone };
+  }
+
+  private upsertHomeZoneInternal(cfg: {
+    uid: string;
+    ownerName: string;
+    label: string;
+    color: string;
+    x: number;
+    z: number;
+  }): HomeZone {
+    const existing = this.homeZones.find((z) => z.ownerUid === cfg.uid);
+    if (existing) {
+      existing.ownerName = cfg.ownerName;
+      existing.label = cfg.label;
+      existing.color = cfg.color;
+      existing.x = cfg.x;
+      existing.z = cfg.z;
+      return existing;
+    }
+    const created: HomeZone = {
+      id: cfg.uid,
+      ownerUid: cfg.uid,
+      ownerName: cfg.ownerName,
+      label: cfg.label,
+      color: cfg.color,
+      x: cfg.x,
+      z: cfg.z,
+      radius: DEFAULT_HOME_ZONE_RADIUS,
+      createdAt: Date.now(),
+    };
+    this.homeZones.push(created);
+    return created;
   }
 
   // =========================================================================
@@ -314,12 +570,9 @@ export class ServerWorldSimulation {
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
     if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return false;
 
-    // Never allow any remote visit or auto-detection to move a locked home location
     if (this.locationLocked && !lockAfterSet) {
       return false;
     }
-
-    // Do not let an automatic visitor estimate overwrite a user's manually chosen city/GPS
     if (source === 'auto' && this.hasLockedLocation()) {
       return false;
     }
@@ -337,7 +590,6 @@ export class ServerWorldSimulation {
     const ok = await this.refreshWeatherFromCoords(lat, lng, false);
     this.saveToDisk();
     this.broadcastState();
-    // Sculpt the 3D valley from the real-world OpenStreetMap + elevation around these coordinates
     void this.refreshMapProfileFromCoords(lat, lng, this.locationName, false);
     return ok;
   }
@@ -355,11 +607,10 @@ export class ServerWorldSimulation {
 
       this.mapProfile = {
         ...profile,
-        locationName: this.locationName !== 'Detecting location…' ? this.locationName : profile.locationName,
+        locationName:
+          this.locationName !== 'Detecting location…' ? this.locationName : profile.locationName,
       };
       setActiveMapProfile(this.mapProfile);
-
-      // Keep survivor, structures, and resources safely on dry land if a real river/lake sits under them
       this.relocateEntitiesOutOfWater();
 
       if (!silent) {
@@ -388,12 +639,19 @@ export class ServerWorldSimulation {
   }
 
   private relocateEntitiesOutOfWater() {
-    if (!isWalkable(this.survivor.x, this.survivor.z)) {
-      const safe = findNearestWalkableSpot(this.survivor.x, this.survivor.z, 16);
-      this.survivor.x = safe.x;
-      this.survivor.z = safe.z;
-      this.survivor.targetX = safe.x;
-      this.survivor.targetZ = safe.z;
+    for (const s of this.survivors) {
+      if (!isWalkable(s.x, s.z)) {
+        const safe = findNearestWalkableSpot(s.x, s.z, 16);
+        s.x = safe.x;
+        s.z = safe.z;
+        s.targetX = safe.x;
+        s.targetZ = safe.z;
+      }
+      if (!isWalkable(s.homeX, s.homeZ)) {
+        const safeHome = findNearestWalkableSpot(s.homeX, s.homeZ, 16);
+        s.homeX = safeHome.x;
+        s.homeZ = safeHome.z;
+      }
     }
     for (const st of this.structures) {
       if (!isWalkable(st.x, st.z)) {
@@ -508,15 +766,20 @@ export class ServerWorldSimulation {
   }
 
   public reincarnateSurvivor() {
-    if (this.survivor.alive) return;
-    const nextGen = this.survivor.generation + 1;
-    this.survivor = createInitialSurvivor(nextGen);
-    this.survivor.x = 1.2;
-    this.survivor.z = 1.6;
+    const primary = this.primarySurvivor;
+    if (primary.alive) return;
+    const nextGen = primary.generation + 1;
+    const reborn = createInitialSurvivor(nextGen, {
+      id: `survivor_${nextGen}`,
+      x: 1.2,
+      z: 1.6,
+      householdId: primary.householdId,
+    });
+    this.survivors[0] = reborn;
     this.speed = 1;
     this.realTimeSynced = true;
     this.addChronicle(
-      `${this.survivor.name} (Generation ${nextGen}) wandered into the valley to carry on the legacy.`,
+      `${reborn.name} (Generation ${nextGen}) wandered into the valley to carry on the legacy.`,
       'milestone'
     );
     this.onFxBroadcast({ type: 'sound', kind: 'bless' });
@@ -532,72 +795,91 @@ export class ServerWorldSimulation {
     this.broadcastState();
   }
 
-  public applyGodPower(tool: GodTool, rawX: number, rawZ: number) {
-    if (!Number.isFinite(rawX) || !Number.isFinite(rawZ)) return;
+  public applyGodPower(
+    tool: GodTool,
+    rawX: number,
+    rawZ: number,
+    actorUid: string | null = null
+  ): { allowed: boolean; ownerName?: string } {
+    if (!Number.isFinite(rawX) || !Number.isFinite(rawZ)) return { allowed: false };
     const dist = Math.hypot(rawX, rawZ);
-    if (dist > PLAYABLE_RADIUS + 3) return;
+    if (dist > PLAYABLE_RADIUS + 3) return { allowed: false };
     const x = Math.round(rawX * 100) / 100;
     const z = Math.round(rawZ * 100) / 100;
 
+    // Enforce protected Home Zones (with extra margin for area-of-effect meteors)
+    const margin = tool === 'meteor' ? 4.8 : tool === 'smite' ? 1.5 : 0;
+    const blockingZone = this.getBlockingHomeZone(x, z, actorUid, margin);
+    if (blockingZone) {
+      return { allowed: false, ownerName: blockingZone.ownerName };
+    }
+
+    const reactNearbyResidents = (msg: string, moodBoost: number, triggerCrate = false) => {
+      for (const s of this.survivors) {
+        if (!s.alive) continue;
+        if (Math.hypot(s.x - x, s.z - z) < 16) {
+          s.blessingsReceived++;
+          s.thought = msg;
+          s.needs.mood = Math.min(100, s.needs.mood + moodBoost);
+          if (triggerCrate) s.decisionCooldown = 0;
+        }
+      }
+    };
+
     if (tool === 'tree') {
-      if (!isWalkable(x, z) || this.resources.length >= 160) return;
+      if (!isWalkable(x, z) || this.resources.length >= 160) return { allowed: false };
       const kind: ResourceKind = Math.random() > 0.45 ? 'pine' : 'oak';
       this.spawnResource(kind, x, z, true, false);
-      this.survivor.blessingsReceived++;
-      if (Math.hypot(this.survivor.x - x, this.survivor.z - z) < 15 && this.survivor.alive) {
-        this.survivor.thought = 'A towering tree sprouted right before my eyes!';
-        this.survivor.needs.mood = Math.min(100, this.survivor.needs.mood + 6);
-      }
-      this.addChronicle(`A lush ${kind === 'pine' ? 'pine' : 'oak'} tree sprouted in the meadow.`, 'blessing');
+      reactNearbyResidents('A towering tree sprouted right before my eyes!', 6);
+      this.addChronicle(
+        `A lush ${kind === 'pine' ? 'pine' : 'oak'} tree sprouted in the meadow.`,
+        'blessing'
+      );
       this.onFxBroadcast({ type: 'spawn', kind, x, z, blessed: true });
       this.commitAction();
-      return;
+      return { allowed: true };
     }
 
     if (tool === 'berries') {
-      if (!isWalkable(x, z) || this.resources.length >= 160) return;
+      if (!isWalkable(x, z) || this.resources.length >= 160) return { allowed: false };
       this.spawnResource('berries', x, z, true, false);
-      this.survivor.blessingsReceived++;
-      if (this.survivor.alive) {
-        this.survivor.thought = 'Fresh berry bushes bloomed nearby! I will not starve.';
-        this.survivor.needs.mood = Math.min(100, this.survivor.needs.mood + 9);
-      }
+      reactNearbyResidents('Fresh berry bushes bloomed nearby! We will not starve.', 9);
       this.addChronicle('A wild berry bush blossomed in the valley.', 'blessing');
       this.onFxBroadcast({ type: 'spawn', kind: 'berries', x, z, blessed: true });
       this.commitAction();
-      return;
+      return { allowed: true };
     }
 
     if (tool === 'rock') {
-      if (!isWalkable(x, z) || this.resources.length >= 160) return;
+      if (!isWalkable(x, z) || this.resources.length >= 160) return { allowed: false };
       this.spawnResource('rock', x, z, true, false);
       this.addChronicle('A mossy stone outcrop emerged from the earth.', 'blessing');
       this.onFxBroadcast({ type: 'spawn', kind: 'rock', x, z, blessed: true });
       this.commitAction();
-      return;
+      return { allowed: true };
     }
 
     if (tool === 'crate') {
-      if (!isWalkable(x, z) || this.resources.length >= 160) return;
+      if (!isWalkable(x, z) || this.resources.length >= 160) return { allowed: false };
       this.spawnResource('crate', x, z, true, false);
-      if (this.survivor.alive) {
-        this.survivor.thought = 'A supply crate fell from the heavens! I should open it.';
-        this.survivor.decisionCooldown = 0;
-      }
+      reactNearbyResidents('A supply crate fell from the heavens! Let me open it.', 10, true);
       this.addChronicle('A blessed supply crate descended into the clearing.', 'blessing');
       this.onFxBroadcast({ type: 'spawn', kind: 'crate', x, z, blessed: true });
       this.commitAction();
-      return;
+      return { allowed: true };
     }
 
     if (tool === 'smite') {
       this.executeSmite(x, z);
-      return;
+      return { allowed: true };
     }
 
     if (tool === 'meteor') {
       this.launchMeteor(x, z);
+      return { allowed: true };
     }
+
+    return { allowed: false };
   }
 
   private commitAction() {
@@ -644,7 +926,7 @@ export class ServerWorldSimulation {
       this.addChronicle(`Divine lightning shattered a ${hitRes.kind} in the meadow.`, 'disaster');
     }
 
-    this.applyDisasterShockToSurvivor(x, z, 5.2, 26);
+    this.applyDisasterShockToSurvivors(x, z, 5.2, 26);
     this.onFxBroadcast({ type: 'smite', x, z, hitStructure: null, hitResource: hitResourceFx });
     this.commitAction();
   }
@@ -655,7 +937,6 @@ export class ServerWorldSimulation {
     this.revision++;
     this.broadcastState();
 
-    // Detonate after matching visual flight duration (720ms)
     const timer = setTimeout(() => {
       this.pendingTimeouts.delete(timer);
       this.detonateMeteor(tx, tz);
@@ -675,7 +956,9 @@ export class ServerWorldSimulation {
       this.destroyStructure(st, 'obliterated by a falling meteor');
     }
 
-    const doomedResources = this.resources.filter((r) => Math.hypot(r.x - x, r.z - z) < blastRadius);
+    const doomedResources = this.resources.filter(
+      (r) => Math.hypot(r.x - x, r.z - z) < blastRadius
+    );
     for (const r of doomedResources) {
       this.removeResource(r);
     }
@@ -684,7 +967,7 @@ export class ServerWorldSimulation {
       this.spawnResource('rock', x, z, false, false);
     }
 
-    this.applyDisasterShockToSurvivor(x, z, 7.8, 38);
+    this.applyDisasterShockToSurvivors(x, z, 7.8, 38);
     this.onFxBroadcast({ type: 'meteor_impact', x, z, destroyedStructures });
     this.commitAction();
   }
@@ -696,43 +979,49 @@ export class ServerWorldSimulation {
     const bpName = STRUCTURE_BLUEPRINTS[st.kind].name;
     this.addChronicle(`The ${bpName} was ${reason}!`, 'disaster');
 
-    if (this.survivor.alive) {
-      this.survivor.disastersEndured++;
-      this.survivor.needs.mood = Math.max(5, this.survivor.needs.mood - 24);
-      this.survivor.action = 'grieving';
-      this.survivor.actionLabel = `Surveying ruined ${bpName}`;
-      this.survivor.thought = `My ${bpName} is gone! Hours of work shattered... I will have to rebuild.`;
-      this.survivor.targetX = st.x + 1.8;
-      this.survivor.targetZ = st.z + 1.8;
-      this.survivor.targetEntityId = null;
-      this.survivor.actionTimer = 45;
-      this.survivor.decisionCooldown = 0.5;
+    for (const s of this.survivors) {
+      if (!s.alive) continue;
+      if (st.householdId && s.householdId !== st.householdId && Math.hypot(s.x - st.x, s.z - st.z) > 12) {
+        continue;
+      }
+      s.disastersEndured++;
+      s.needs.mood = Math.max(5, s.needs.mood - 24);
+      s.action = 'grieving';
+      s.actionLabel = `Surveying ruined ${bpName}`;
+      s.thought = `Our ${bpName} is gone! Hours of work shattered... We will have to rebuild.`;
+      s.targetX = st.x + 1.8;
+      s.targetZ = st.z + 1.8;
+      s.targetEntityId = null;
+      s.actionTimer = 45;
+      s.decisionCooldown = 0.5;
     }
   }
 
-  private applyDisasterShockToSurvivor(x: number, z: number, radius: number, maxDamage: number) {
-    if (!this.survivor.alive) return;
-    const d = Math.hypot(this.survivor.x - x, this.survivor.z - z);
-    if (d < radius) {
-      const falloff = 1 - d / radius;
-      const dmg = Math.round(maxDamage * falloff);
-      if (dmg > 4) {
-        this.survivor.needs.health = Math.max(0, this.survivor.needs.health - dmg);
-        this.survivor.hitFlash = 1.0;
-      }
-      this.survivor.needs.mood = Math.max(5, this.survivor.needs.mood - 18);
-      const awayX = this.survivor.x - x || 1;
-      const awayZ = this.survivor.z - z || 1;
-      const len = Math.hypot(awayX, awayZ) || 1;
-      const fleeX = this.survivor.x + (awayX / len) * 6.5;
-      const fleeZ = this.survivor.z + (awayZ / len) * 6.5;
-      if (isWalkable(fleeX, fleeZ)) {
-        this.survivor.action = 'fleeing';
-        this.survivor.actionLabel = 'Fleeing divine strike';
-        this.survivor.thought = 'The heavens are angry! Take cover!';
-        this.survivor.targetX = fleeX;
-        this.survivor.targetZ = fleeZ;
-        this.survivor.actionTimer = 18;
+  private applyDisasterShockToSurvivors(x: number, z: number, radius: number, maxDamage: number) {
+    for (const s of this.survivors) {
+      if (!s.alive) continue;
+      const d = Math.hypot(s.x - x, s.z - z);
+      if (d < radius) {
+        const falloff = 1 - d / radius;
+        const dmg = Math.round(maxDamage * falloff);
+        if (dmg > 4) {
+          s.needs.health = Math.max(0, s.needs.health - dmg);
+          s.hitFlash = 1.0;
+        }
+        s.needs.mood = Math.max(5, s.needs.mood - 18);
+        const awayX = s.x - x || 1;
+        const awayZ = s.z - z || 1;
+        const len = Math.hypot(awayX, awayZ) || 1;
+        const fleeX = s.x + (awayX / len) * 6.5;
+        const fleeZ = s.z + (awayZ / len) * 6.5;
+        if (isWalkable(fleeX, fleeZ)) {
+          s.action = 'fleeing';
+          s.actionLabel = 'Fleeing divine strike';
+          s.thought = 'The heavens are angry! Take cover!';
+          s.targetX = fleeX;
+          s.targetZ = fleeZ;
+          s.actionTimer = 18;
+        }
       }
     }
   }
@@ -769,8 +1058,10 @@ export class ServerWorldSimulation {
   private stepSimulationCore(simDt: number, visualDt: number, isOfflineCatchup: boolean) {
     // 1. Advance age & real-time local clock
     const dayDelta = simDt / SECONDS_PER_DAY;
-    if (this.survivor.alive) {
-      this.survivor.ageDays += dayDelta;
+    for (const s of this.survivors) {
+      if (s.alive) {
+        s.ageDays += dayDelta;
+      }
     }
 
     if (this.realTimeSynced && !isOfflineCatchup) {
@@ -859,23 +1150,23 @@ export class ServerWorldSimulation {
     }
 
     if (
-      treeCount < 14 &&
-      Math.random() < (simDt / 7200) * (this.weather === 'rain' ? 1.6 : 0.7)
+      treeCount < 18 &&
+      Math.random() < (simDt / 6000) * (this.weather === 'rain' ? 1.6 : 0.75)
     ) {
       const a = Math.random() * Math.PI * 2;
-      const rad = 11 + Math.random() * 14;
+      const rad = 10 + Math.random() * 16;
       const sx = Math.cos(a) * rad;
       const sz = Math.sin(a) * rad;
       if (
         isWalkable(sx, sz) &&
-        !this.structures.some((st) => Math.hypot(st.x - sx, st.z - sz) < 4.5)
+        !this.structures.some((st) => Math.hypot(st.x - sx, st.z - sz) < 4.2)
       ) {
         this.spawnResource(Math.random() > 0.5 ? 'pine' : 'oak', sx, sz, false, isOfflineCatchup);
       }
     }
-    if (berryCount < 4 && Math.random() < simDt / 9000) {
+    if (berryCount < 7 && Math.random() < simDt / 7200) {
       const a = Math.random() * Math.PI * 2;
-      const rad = 8 + Math.random() * 14;
+      const rad = 7 + Math.random() * 17;
       const sx = Math.cos(a) * rad;
       const sz = Math.sin(a) * rad;
       if (isWalkable(sx, sz)) {
@@ -901,78 +1192,132 @@ export class ServerWorldSimulation {
       }
     }
 
-    // 5. Autonomous Survivor AI
-    stepSurvivorAI(simDt, visualDt, {
-      day: this.day,
-      timeOfDay: this.timeOfDay,
-      temperatureC,
-      weather: this.weather,
-      conditionText: this.getCurrentConditionText(),
-      snowCover: this.snowCover,
-      iceCover: this.iceCover,
-      isOfflineCatchup,
-      resources: this.resources,
-      structures: this.structures,
-      survivor: this.survivor,
-      addChronicle: (text, tone) => this.addChronicle(text, tone),
-      onStructurePlanned: (st) => {
-        this.structures.push(st);
-        if (!isOfflineCatchup) this.saveToDisk();
-      },
-      onStructureCompleted: (st) => {
-        if (!isOfflineCatchup) {
-          this.onFxBroadcast({
-            type: 'structure_completed',
-            x: st.x,
-            z: st.z,
-            kind: st.kind,
-          });
+    // 5. Step All Autonomous Survivors (with neighborhood socializing, bartering & families!)
+    const newlyBorn: SurvivorState[] = [];
+    for (const resident of this.survivors) {
+      if (!resident.alive) continue;
+      stepSurvivorAI(simDt, visualDt, {
+        day: this.day,
+        timeOfDay: this.timeOfDay,
+        temperatureC,
+        weather: this.weather,
+        conditionText: this.getCurrentConditionText(),
+        snowCover: this.snowCover,
+        iceCover: this.iceCover,
+        isOfflineCatchup,
+        resources: this.resources,
+        structures: this.structures,
+        survivor: resident,
+        allSurvivors: this.survivors,
+        addChronicle: (text, tone) => this.addChronicle(text, tone),
+        onStructurePlanned: (st) => {
+          this.structures.push(st);
+          if (!isOfflineCatchup) this.saveToDisk();
+        },
+        onStructureCompleted: (st) => {
+          if (!isOfflineCatchup) {
+            this.onFxBroadcast({
+              type: 'structure_completed',
+              x: st.x,
+              z: st.z,
+              kind: st.kind,
+            });
+            this.saveToDisk();
+          }
+        },
+        onResourceHarvested: (res, depleted) => {
+          if (!isOfflineCatchup) {
+            this.onFxBroadcast({
+              type: 'harvest',
+              x: res.x,
+              z: res.z,
+              kind: res.kind,
+              depleted,
+            });
+          }
+          if (depleted) {
+            this.removeResource(res);
+          }
+        },
+        onActionSound: (kind) => {
+          if (!isOfflineCatchup && this.connectedObservers > 0) {
+            this.onFxBroadcast({ type: 'sound', kind });
+          }
+        },
+        onSocialEncounter: (a, b, kind) => {
+          if (!isOfflineCatchup) {
+            this.onFxBroadcast({
+              type: 'social',
+              kind,
+              x: (a.x + b.x) * 0.5,
+              z: (a.z + b.z) * 0.5,
+            });
+            if (kind === 'partner') {
+              this.onFxBroadcast({ type: 'sound', kind: 'bless' });
+              this.saveToDisk();
+            }
+          }
+        },
+        onWelcomeFamilyMember: (parentA, parentB, fx, fz) => {
+          if (this.survivors.filter((s) => s.alive).length + newlyBorn.length >= 10) return;
+          const usedNames = new Set(this.survivors.map((s) => s.name));
+          const childName =
+            SURVIVOR_NAMES.find((n) => !usedNames.has(n)) || `Heir ${this.survivors.length + 1}`;
+          const safeSpot = findNearestWalkableSpot(fx, fz, 6);
+          const child = createInitialSurvivor(
+            Math.max(parentA.generation, parentB.generation) + 1,
+            {
+              id: this.nextId('child'),
+              name: childName,
+              x: safeSpot.x,
+              z: safeSpot.z,
+              tunicColor:
+                RESIDENT_TUNIC_PALETTE[(this.survivors.length + newlyBorn.length) % RESIDENT_TUNIC_PALETTE.length],
+              householdId: parentA.householdId,
+              ownerUid: parentA.ownerUid || parentB.ownerUid,
+              ownerName: parentA.ownerName || parentB.ownerName,
+            }
+          );
+          child.relationships[parentA.id] = 85;
+          child.relationships[parentB.id] = 85;
+          child.thought = `Growing up in ${parentA.name} & ${parentB.name}'s homestead!`;
+          newlyBorn.push(child);
+          this.addChronicle(
+            `${parentA.name} and ${parentB.name} welcomed ${childName} into their family homestead!`,
+            'milestone'
+          );
+          this.onFxBroadcast({ type: 'social', kind: 'child', x: safeSpot.x, z: safeSpot.z });
+          this.onFxBroadcast({ type: 'sound', kind: 'bless' });
+        },
+        onSurvivorDied: (deadResident) => {
+          const grave: WorldStructure = {
+            id: this.nextId('grave'),
+            kind: 'gravestone',
+            x: deadResident.x,
+            z: deadResident.z,
+            rotation: 0,
+            hp: 500,
+            maxHp: 500,
+            buildProgress: 1,
+            woodRequired: 0,
+            stoneRequired: 0,
+            woodDelivered: 0,
+            stoneDelivered: 0,
+            cropGrowth: 0,
+            fuel: 0,
+            builtAtDay: this.day,
+            label: `Here lies ${deadResident.name} (Gen ${deadResident.generation})`,
+          };
+          this.structures.push(grave);
           this.saveToDisk();
-        }
-      },
-      onResourceHarvested: (res, depleted) => {
-        if (!isOfflineCatchup) {
-          this.onFxBroadcast({
-            type: 'harvest',
-            x: res.x,
-            z: res.z,
-            kind: res.kind,
-            depleted,
-          });
-        }
-        if (depleted) {
-          this.removeResource(res);
-        }
-      },
-      onActionSound: (kind) => {
-        if (!isOfflineCatchup && this.connectedObservers > 0) {
-          this.onFxBroadcast({ type: 'sound', kind });
-        }
-      },
-      onSurvivorDied: () => {
-        const grave: WorldStructure = {
-          id: this.nextId('grave'),
-          kind: 'gravestone',
-          x: this.survivor.x,
-          z: this.survivor.z,
-          rotation: 0,
-          hp: 500,
-          maxHp: 500,
-          buildProgress: 1,
-          woodRequired: 0,
-          stoneRequired: 0,
-          woodDelivered: 0,
-          stoneDelivered: 0,
-          cropGrowth: 0,
-          fuel: 0,
-          builtAtDay: this.day,
-          label: `Here lies ${this.survivor.name} (Gen ${this.survivor.generation})`,
-        };
-        this.structures.push(grave);
-        this.saveToDisk();
-      },
-      nextId: (prefix) => this.nextId(prefix),
-    });
+        },
+        nextId: (prefix) => this.nextId(prefix),
+      });
+    }
+    if (newlyBorn.length > 0) {
+      this.survivors.push(...newlyBorn);
+      this.saveToDisk();
+    }
   }
 
   // =========================================================================
@@ -998,7 +1343,7 @@ export class ServerWorldSimulation {
       text,
       tone,
     };
-    this.chronicle = [entry, ...this.chronicle].slice(0, 28);
+    this.chronicle = [entry, ...this.chronicle].slice(0, 32);
   }
 
   private computeCurrentTemperatureC(): number {
@@ -1032,7 +1377,8 @@ export class ServerWorldSimulation {
     const r = Math.random();
     let weather: WeatherType;
     if (prev === 'clear') {
-      weather = r < 0.32 ? 'clear' : r < 0.56 ? 'rain' : r < 0.74 ? 'icy' : r < 0.9 ? 'snow' : 'storm';
+      weather =
+        r < 0.32 ? 'clear' : r < 0.56 ? 'rain' : r < 0.74 ? 'icy' : r < 0.9 ? 'snow' : 'storm';
     } else if (prev === 'storm') {
       weather = r < 0.45 ? 'rain' : r < 0.8 ? 'clear' : 'icy';
     } else if (prev === 'icy') {
@@ -1094,6 +1440,32 @@ export class ServerWorldSimulation {
     if (idx >= 0) this.resources.splice(idx, 1);
   }
 
+  private spawnInitialAiNeighbors() {
+    const neighborSpecs = [
+      { name: 'Mira', angle: 0.9, dist: 15.5, color: RESIDENT_TUNIC_PALETTE[1] },
+      { name: 'Rowan', angle: 3.7, dist: 16.5, color: RESIDENT_TUNIC_PALETTE[2] },
+    ];
+    for (let i = 0; i < neighborSpecs.length; i++) {
+      const spec = neighborSpecs[i];
+      if (this.survivors.some((s) => s.name === spec.name)) continue;
+      const rawX = Math.cos(spec.angle) * spec.dist;
+      const rawZ = Math.sin(spec.angle) * spec.dist;
+      const spot = isWalkable(rawX, rawZ)
+        ? { x: rawX, z: rawZ }
+        : findNearestWalkableSpot(rawX, rawZ, 16);
+      const neighbor = createInitialSurvivor(1, {
+        id: this.nextId('neighbor'),
+        name: spec.name,
+        x: Math.round(spot.x * 100) / 100,
+        z: Math.round(spot.z * 100) / 100,
+        tunicColor: spec.color,
+        householdId: `hh_${spec.name.toLowerCase()}`,
+      });
+      neighbor.thought = `Settling in on the far side of the valley. Wonder if anyone else lives out here?`;
+      this.survivors.push(neighbor);
+    }
+  }
+
   private seedInitialWorld(keepLocation: boolean) {
     this.startedAtMs = Date.now();
     this.day = 1;
@@ -1111,7 +1483,18 @@ export class ServerWorldSimulation {
     this.resources = [];
     this.structures = [];
     this.chronicle = [];
-    this.survivor = createInitialSurvivor(1);
+    this.homeZones = [];
+
+    const alden = createInitialSurvivor(1, {
+      id: 'survivor_1',
+      name: 'Alden',
+      x: 0.8,
+      z: 1.4,
+      tunicColor: RESIDENT_TUNIC_PALETTE[0],
+      householdId: 'hh_alden',
+    });
+    this.survivors = [alden];
+    this.spawnInitialAiNeighbors();
 
     const spawnBatch = (
       kind: ResourceKind,
@@ -1130,7 +1513,6 @@ export class ServerWorldSimulation {
         const x = Math.cos(a) * r;
         const z = Math.sin(a) * r;
         if (!isWalkable(x, z)) continue;
-        // Keep natural trees/rocks off paved streets when real map is active
         if (this.mapProfile) {
           const road = getRoadInfluenceAt(x, z);
           if (road.strength > 0.35 && road.kind !== 'path') continue;
@@ -1145,18 +1527,17 @@ export class ServerWorldSimulation {
       }
     };
 
-    spawnBatch('pine', 18, 9, 26, true);
-    spawnBatch('oak', 12, 7.5, 24, true);
-    spawnBatch('berries', 9, 5.5, 20, true);
-    spawnBatch('rock', 11, 7.5, 25, false);
+    spawnBatch('pine', 22, 7.5, 26, true);
+    spawnBatch('oak', 14, 6.5, 24, true);
+    spawnBatch('berries', 12, 5.0, 23, true);
+    spawnBatch('rock', 14, 7.0, 25, false);
 
-    // Ensure survivor spawns on dry land if a real river passes through (0, 0)
     this.relocateEntitiesOutOfWater();
 
     this.addChronicle(
       this.mapProfile
-        ? `${this.survivor.name} stepped into a real-map valley sculpted from ${this.mapProfile.locationName}.`
-        : `${this.survivor.name} stepped into Hearthvale on a 24/7 living server—synced to real time and local weather.`,
+        ? `Alden, Mira, and Rowan settled across the real-map valley of ${this.mapProfile.locationName}.`
+        : `Alden, Mira, and Rowan settled in different districts of Hearthvale—free to roam, barter, and form families.`,
       'milestone'
     );
   }
@@ -1164,7 +1545,7 @@ export class ServerWorldSimulation {
   public saveToDisk() {
     try {
       const payload: PersistedServerWorld = {
-        version: 3,
+        version: 4,
         savedAtMs: Date.now(),
         startedAtMs: this.startedAtMs,
         day: this.day,
@@ -1188,10 +1569,12 @@ export class ServerWorldSimulation {
             ? this.savedCoords
             : null,
         mapProfile: this.mapProfile,
-        survivor: this.survivor,
+        survivor: this.primarySurvivor,
+        survivors: this.survivors,
+        homeZones: this.homeZones,
         resources: this.resources,
         structures: this.structures,
-        chronicle: this.chronicle.slice(0, 28),
+        chronicle: this.chronicle.slice(0, 32),
       };
       const tmpPath = `${this.saveFilePath}.tmp`;
       fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
@@ -1208,7 +1591,10 @@ export class ServerWorldSimulation {
       if (!fs.existsSync(this.saveFilePath)) return false;
       const raw = fs.readFileSync(this.saveFilePath, 'utf8');
       const saved = JSON.parse(raw) as PersistedServerWorld;
-      if (!saved || saved.version !== 3 || !saved.survivor) return false;
+      if (!saved || (saved.version !== 3 && saved.version !== 4)) return false;
+      if (!saved.survivor && (!Array.isArray(saved.survivors) || saved.survivors.length === 0)) {
+        return false;
+      }
 
       this.startedAtMs = saved.startedAtMs || Date.now();
       this.day = saved.day || 1;
@@ -1248,36 +1634,64 @@ export class ServerWorldSimulation {
         this.mapProfile = null;
         setActiveMapProfile(null);
       }
-      this.survivor = saved.survivor;
+
       this.resources = Array.isArray(saved.resources) ? saved.resources : [];
       this.structures = Array.isArray(saved.structures) ? saved.structures : [];
       this.chronicle = Array.isArray(saved.chronicle) ? saved.chronicle : [];
+      this.homeZones = Array.isArray(saved.homeZones) ? saved.homeZones : [];
 
-      // If the server was restarted after downtime, catch up elapsed real time
+      // Seamless v3 -> v4 migration: preserve Alden + buildings, add autonomous neighbors!
+      let migratedFromV3 = false;
+      if (Array.isArray(saved.survivors) && saved.survivors.length > 0) {
+        this.survivors = saved.survivors.map((s, idx) => normalizeSurvivorState(s, idx));
+      } else if (saved.survivor) {
+        migratedFromV3 = true;
+        const alden = normalizeSurvivorState(saved.survivor, 0);
+        alden.householdId = alden.householdId || 'hh_alden';
+        for (const st of this.structures) {
+          if (!st.householdId) st.householdId = alden.householdId;
+        }
+        this.survivors = [alden];
+        this.spawnInitialAiNeighbors();
+        this.addChronicle(
+          'New neighbors Mira and Rowan arrived in distant parts of the valley!',
+          'milestone'
+        );
+      }
+
+      // Catch up elapsed real-world downtime across all alive residents
       const downtimeSec = Math.min(
         7 * SECONDS_PER_DAY,
         Math.max(0, (Date.now() - (saved.savedAtMs || Date.now())) / 1000)
       );
-      if (downtimeSec >= 20 && this.survivor.alive && this.speed > 0) {
-        const prevStructures = this.survivor.structuresBuilt;
+      const anyAlive = this.survivors.some((s) => s.alive);
+      if (downtimeSec >= 20 && anyAlive && this.speed > 0) {
+        const prevBuilt = this.structures.filter(
+          (st) => st.buildProgress >= 1 && st.kind !== 'gravestone'
+        ).length;
         let remaining = downtimeSec;
-        while (remaining > 0 && this.survivor.alive) {
+        while (remaining > 0 && this.survivors.some((s) => s.alive)) {
           const chunk = Math.min(30, remaining);
           remaining -= chunk;
           this.stepSimulationCore(chunk, 0.05, true);
         }
-        const builtDelta = this.survivor.structuresBuilt - prevStructures;
+        const builtDelta =
+          this.structures.filter((st) => st.buildProgress >= 1 && st.kind !== 'gravestone').length -
+          prevBuilt;
         const durLabel = formatDurationCompact(downtimeSec);
-        if (this.survivor.alive) {
+        if (this.survivors.some((s) => s.alive)) {
           this.addChronicle(
             builtDelta > 0
-              ? `After server downtime (${durLabel}), ${this.survivor.name} survived and finished ${builtDelta} structure${builtDelta > 1 ? 's' : ''}.`
-              : `After server downtime (${durLabel}), ${this.survivor.name} kept living in Hearthvale.`,
+              ? `After server downtime (${durLabel}), the valley endured and finished ${builtDelta} structure${builtDelta > 1 ? 's' : ''}.`
+              : `After server downtime (${durLabel}), Hearthvale's residents kept living in the valley.`,
             'milestone'
           );
         }
         this.saveToDisk();
+      } else if (migratedFromV3) {
+        this.saveToDisk();
       }
+
       return true;
     } catch (err) {
       console.error('Failed to load Hearthvale world from disk, starting fresh:', err);

@@ -43,9 +43,32 @@ export type AIActionType =
   | 'sleeping'
   | 'farming'
   | 'praying'
+  | 'socializing'
+  | 'trading'
   | 'fleeing'
   | 'grieving'
   | 'dead';
+
+export type PlacementMode = 'none' | 'spawn_agent' | 'claim_zone';
+
+export interface HomeZone {
+  id: string;
+  ownerUid: string;
+  ownerName: string;
+  label: string;
+  color: string;
+  x: number;
+  z: number;
+  radius: number;
+  createdAt: number;
+}
+
+export interface AuthUserInfo {
+  uid: string;
+  displayName: string;
+  email: string | null;
+  photoURL: string | null;
+}
 
 export interface WorldResource {
   id: string;
@@ -78,6 +101,7 @@ export interface WorldStructure {
   cropGrowth: number; // for garden plots 0..1
   fuel: number; // for campfire 0..100
   builtAtDay: number;
+  householdId?: string;
   label?: string;
 }
 
@@ -87,6 +111,7 @@ export interface SurvivorNeeds {
   warmth: number; // 0..100 (100 = cozy, 0 = freezing)
   energy: number; // 0..100 (100 = rested, 0 = exhausted)
   mood: number; // 0..100 (100 = inspired, 0 = despair)
+  social: number; // 0..100 (100 = connected, 0 = bored/lonely -> seeks neighbors!)
 }
 
 export interface SurvivorInventory {
@@ -106,6 +131,16 @@ export interface SurvivorState {
   id: string;
   name: string;
   generation: number;
+  tunicColor: string;
+  householdId: string;
+  homeX: number;
+  homeZ: number;
+  ownerUid: string | null;
+  ownerName: string | null;
+  partnerId: string | null;
+  partnerName: string | null;
+  relationships: Record<string, number>;
+  socialCooldown: number;
   x: number;
   z: number;
   facing: number;
@@ -239,12 +274,37 @@ export interface RealMapProfile {
   attribution: string;
 }
 
+export interface HudMapSurvivorDot {
+  id: string;
+  name: string;
+  x: number;
+  z: number;
+  tunicColor: string;
+  alive: boolean;
+  selected: boolean;
+  ownerName: string | null;
+}
+
 export interface HudMapData {
   profile: RealMapProfile;
   survivorX: number;
   survivorZ: number;
   survivorFacing: number;
+  survivors: HudMapSurvivorDot[];
+  homeZones: HomeZone[];
   structures: { id: string; x: number; z: number; kind: StructureKind; complete: boolean }[];
+}
+
+export interface HudSurvivorSummary {
+  id: string;
+  name: string;
+  alive: boolean;
+  tunicColor: string;
+  ownerUid: string | null;
+  ownerName: string | null;
+  partnerName: string | null;
+  actionLabel: string;
+  householdId: string;
 }
 
 export interface HudSnapshot {
@@ -268,11 +328,23 @@ export interface HudSnapshot {
   locationLocked: boolean;
   activeBuildStatus: string | null;
   activeTool: GodTool;
+  placementMode: PlacementMode;
+  zoneNotice: string | null;
   followSurvivor: boolean;
   muted: boolean;
+  selectedSurvivorId: string;
+  survivorsSummary: HudSurvivorSummary[];
+  homeZones: HomeZone[];
   survivor: {
+    id: string;
     name: string;
     generation: number;
+    tunicColor: string;
+    householdId: string;
+    partnerName: string | null;
+    ownerUid: string | null;
+    ownerName: string | null;
+    friendsCount: number;
     alive: boolean;
     causeOfDeath: string | null;
     action: AIActionType;
@@ -491,6 +563,8 @@ export type ServerFxEvent =
   | { type: 'meteor_impact'; x: number; z: number; destroyedStructures: { x: number; z: number }[] }
   | { type: 'harvest'; x: number; z: number; kind: ResourceKind; depleted: boolean }
   | { type: 'structure_completed'; x: number; z: number; kind: StructureKind }
+  | { type: 'social'; kind: 'chat' | 'trade' | 'partner' | 'child'; x: number; z: number }
+  | { type: 'zone_denied'; x: number; z: number; ownerName: string }
   | { type: 'sound'; kind: 'chop' | 'mine' | 'build' | 'complete' | 'bless' }
   | { type: 'natural_lightning'; x: number; z: number };
 
@@ -517,6 +591,8 @@ export interface ServerWorldState {
   liveWeather: LiveWeatherPayload | null;
   mapProfile?: RealMapProfile | null;
   survivor: SurvivorState;
+  survivors: SurvivorState[];
+  homeZones: HomeZone[];
   resources: WorldResource[];
   structures: WorldStructure[];
   chronicle: ChronicleEntry[];

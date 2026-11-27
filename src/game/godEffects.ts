@@ -757,6 +757,74 @@ export class GodToolVfxSystem {
     }
   }
 
+  /** Warm visual sparks when AI residents chat, trade, form a family, or welcome a new member. */
+  public triggerSocialFx(x: number, z: number, kind: 'chat' | 'trade' | 'partner' | 'child') {
+    const gy = groundHeightAt(x, z);
+    const palette =
+      kind === 'trade'
+        ? { ring: '#fbbf24', start: '#fef3c7', end: '#f59e0b', count: 22 }
+        : kind === 'partner' || kind === 'child'
+          ? { ring: '#fb7185', start: '#ffe4e6', end: '#f43f5e', count: 34 }
+          : { ring: '#67e8f9', start: '#cffafe', end: '#38bdf8', count: 14 };
+
+    this.spawnRing(
+      x,
+      gy + 0.12,
+      z,
+      0.35,
+      kind === 'partner' || kind === 'child' ? 3.8 : 2.2,
+      palette.ring,
+      0.65,
+      0.85,
+      false
+    );
+    this.emitGlowBurst({
+      x,
+      y: gy + 1.25,
+      z,
+      count: palette.count,
+      colorStart: palette.start,
+      colorEnd: palette.end,
+      speedMin: 0.7,
+      speedMax: 2.4,
+      upMin: 1.8,
+      upMax: 4.5,
+      gravity: 1.4,
+      drag: 1.7,
+      scaleMin: 0.55,
+      scaleMax: 1.1,
+      stretch: 1.5,
+      swirl: 2.8,
+      lifeMin: 0.55,
+      lifeMax: 1.15,
+    });
+  }
+
+  /** Crisp crimson shield ripple when a God Tool is blocked by another player's Home Zone. */
+  public triggerZoneDenied(x: number, z: number) {
+    const gy = groundHeightAt(x, z);
+    this.spawnRing(x, gy + 0.14, z, 0.4, 2.8, '#f87171', 0.45, 0.9, true);
+    this.emitGlowBurst({
+      x,
+      y: gy + 0.6,
+      z,
+      count: 16,
+      colorStart: '#fecaca',
+      colorEnd: '#ef4444',
+      speedMin: 1.4,
+      speedMax: 3.4,
+      upMin: 1.4,
+      upMax: 3.6,
+      gravity: 8,
+      drag: 1.8,
+      scaleMin: 0.5,
+      scaleMax: 0.95,
+      stretch: 1.8,
+      lifeMin: 0.28,
+      lifeMax: 0.55,
+    });
+  }
+
   // =========================================================================
   // LOW-LEVEL POOLED EMITTERS
   // =========================================================================

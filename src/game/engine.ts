@@ -1,7 +1,12 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { createInitialSurvivor, stepSurvivorAI } from './ai';
+import {
+  createInitialSurvivor,
+  normalizeSurvivorState,
+  RESIDENT_TUNIC_PALETTE,
+  stepSurvivorAI,
+} from './ai';
 import { SoundEngine } from './audio';
 import { GodToolVfxSystem } from './godEffects';
 import {
@@ -21,9 +26,11 @@ import {
   type ClimateForecastPoint,
   type GamePhase,
   type GodTool,
+  type HomeZone,
   type HudSnapshot,
   type InspectTarget,
   type LiveWeatherPayload,
+  type PlacementMode,
   type RealMapProfile,
   type ResourceKind,
   type ServerFxEvent,
@@ -34,6 +41,22 @@ import {
   type WorldResource,
   type WorldStructure,
 } from './types';
+
+export interface PlayerActionResult {
+  action: 'spawnSurvivor' | 'claimZone';
+  ok: boolean;
+  error?: string;
+  survivorId?: string;
+  zone?: HomeZone;
+}
+
+export interface PlacementDraft {
+  survivorName: string;
+  tunicColor: string;
+  zoneLabel: string;
+}
+
+const HOME_ZONE_DEFAULT_RADIUS = 10.5;
 
 // Pre-allocated scratch objects to guarantee zero GC pressure in the render loop
 const _vec3 = new THREE.Vector3();
@@ -98,6 +121,8 @@ interface PersistedWorld {
   iceCover: number;
   idCounter: number;
   survivor: SurvivorState;
+  survivors?: SurvivorState[];
+  homeZones?: HomeZone[];
   resources: WorldResource[];
   structures: WorldStructure[];
   chronicle: ChronicleEntry[];
@@ -172,7 +197,11 @@ export class HearthvaleEngine {
   private structureMeshes = new Map<string, THREE.Group>();
   private perimeterTrunks: THREE.InstancedMesh | null = null;
   private perimeterCrowns: THREE.InstancedMesh | null = null;
-  private survivorRig: SurvivorRig;
+  private survivorRigs = new Map<
+    string,
+    { rig: SurvivorRig; vx: number; vz: number; facing: number; tunicColor: string }
+  >();
+  private zoneVisuals = new Map<string, { group: THREE.Group; key: string }>();
   private hoverReticle: THREE.Mesh;
   private reticleMat: THREE.MeshBasicMaterial;
 
@@ -224,24 +253,30 @@ export class HearthvaleEngine {
   private iceCover = 0;
   private wetness = 0;
   private activeTool: GodTool = 'observe';
+  private placementMode: PlacementMode = 'none';
+  private pendingPlacementDraft: PlacementDraft | null = null;
+  private zoneNotice: string | null = null;
+  private zoneNoticeTimer = 0;
   private followSurvivor = false;
   private idCounter = 1;
 
   private resources: WorldResource[] = [];
   private structures: WorldStructure[] = [];
-  private survivor: SurvivorState;
+  private survivors: SurvivorState[] = [];
+  private selectedSurvivorId = '';
+  private homeZones: HomeZone[] = [];
   private chronicle: ChronicleEntry[] = [];
   private inspected: InspectTarget | null = null;
 
-  // Juice / Loop Timers & 24/7 Server WebSocket Sync
+  // Juice / Loop Timers & 24/7 Server WebSocket Sync + Firebase Auth Session
   private ws: WebSocket | null = null;
   private wsReconnectTimer = 0;
   private wsReconnectAttempt = 0;
   private serverConnected = false;
   private serverAutoLocationRequested = false;
-  private visualSurvivorX = 0.8;
-  private visualSurvivorZ = 1.4;
-  private visualSurvivorFacing = 0.3;
+  private authToken: string | null = null;
+  private currentUserUid: string | null = null;
+  private onPlayerActionResult?: (result: PlayerActionResult) => void;
 
   private hitstopTimer = 0;
   private shakeIntensity = 0;
@@ -457,16 +492,16 @@ export class HearthvaleEngine {
     // Dedicated God Tool particle & shockwave visual feedback system
     this.godVfx = new GodToolVfxSystem(this.scene);
 
-    // Survivor Rig
-    this.survivorRig = buildSurvivorRig(this.materials);
-    this.scene.add(this.survivorRig.root);
-
     // Restore persistent always-running world OR seed a fresh valley
-    this.survivor = createInitialSurvivor(1);
+    const initialAlden = createInitialSurvivor(1, { name: 'Alden', tunicColor: RESIDENT_TUNIC_PALETTE[0] });
+    this.survivors = [initialAlden];
+    this.selectedSurvivorId = initialAlden.id;
     const restored = this.restorePersistedWorld();
     if (!restored) {
       this.seedInitialWorld();
     }
+    this.reconcileSurvivorRigs(true);
+    this.syncHomeZoneMeshes(true);
 
     // Pre-warm shaders on real GPUs
     if (!this.isSoftwareGl) {
@@ -538,6 +573,9 @@ export class HearthvaleEngine {
         }
         this.serverConnected = true;
         this.wsReconnectAttempt = 0;
+        if (this.authToken) {
+          this.sendToServer({ type: 'auth:token', token: this.authToken });
+        }
       };
 
       ws.onmessage = (event) => {
@@ -552,6 +590,21 @@ export class HearthvaleEngine {
             this.applyMapProfile((msg.mapProfile ?? null) as RealMapProfile | null);
           } else if (msg?.type === 'world:fx' && msg.fx) {
             this.applyServerFx(msg.fx as ServerFxEvent);
+          } else if (msg?.type === 'player:actionResult') {
+            const result: PlayerActionResult = {
+              action: msg.action === 'claimZone' ? 'claimZone' : 'spawnSurvivor',
+              ok: Boolean(msg.ok),
+              error: typeof msg.error === 'string' ? msg.error : undefined,
+              survivorId: typeof msg.survivorId === 'string' ? msg.survivorId : undefined,
+              zone: msg.zone as HomeZone | undefined,
+            };
+            if (result.ok && result.survivorId) {
+              this.selectSurvivor(result.survivorId, true);
+            } else if (result.ok && result.zone) {
+              this.focusCameraAt(result.zone.x, result.zone.z);
+            }
+            this.onPlayerActionResult?.(result);
+            this.pushHud(true);
           }
         } catch {
           // ignore malformed messages
@@ -586,6 +639,177 @@ export class HearthvaleEngine {
     return false;
   }
 
+  private get activeSurvivor(): SurvivorState {
+    const found = this.survivors.find((s) => s.id === this.selectedSurvivorId);
+    if (found) return found;
+    const firstAlive = this.survivors.find((s) => s.alive);
+    if (firstAlive) {
+      this.selectedSurvivorId = firstAlive.id;
+      return firstAlive;
+    }
+    if (this.survivors.length > 0) {
+      this.selectedSurvivorId = this.survivors[0].id;
+      return this.survivors[0];
+    }
+    const fallback = createInitialSurvivor(1, { name: 'Alden', tunicColor: RESIDENT_TUNIC_PALETTE[0] });
+    this.survivors = [fallback];
+    this.selectedSurvivorId = fallback.id;
+    return fallback;
+  }
+
+  private getLocalBlockingHomeZone(x: number, z: number, margin = 0): HomeZone | null {
+    for (const zItem of this.homeZones) {
+      if (Math.hypot(x - zItem.x, z - zItem.z) <= zItem.radius + margin) {
+        if (!this.currentUserUid || zItem.ownerUid !== this.currentUserUid) {
+          return zItem;
+        }
+      }
+    }
+    return null;
+  }
+
+  private canPlaceZoneAt(x: number, z: number): boolean {
+    if (!isWalkable(x, z)) return false;
+    if (Math.hypot(x, z) > PLAYABLE_RADIUS - 3.5) return false;
+    for (const zItem of this.homeZones) {
+      if (this.currentUserUid && zItem.ownerUid === this.currentUserUid) continue;
+      if (Math.hypot(x - zItem.x, z - zItem.z) < zItem.radius + HOME_ZONE_DEFAULT_RADIUS - 3.0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private reconcileSurvivorRigs(snapVisuals: boolean) {
+    const keepIds = new Set<string>();
+    for (const s of this.survivors) {
+      keepIds.add(s.id);
+      const existing = this.survivorRigs.get(s.id);
+      if (!existing || existing.tunicColor !== s.tunicColor) {
+        if (existing) {
+          this.scene.remove(existing.rig.root);
+          existing.rig.disposeCustom();
+        }
+        const rig = buildSurvivorRig(this.materials, s.tunicColor);
+        rig.root.userData = { entityKind: 'survivor', entityId: s.id };
+        this.scene.add(rig.root);
+        this.survivorRigs.set(s.id, {
+          rig,
+          vx: s.x,
+          vz: s.z,
+          facing: s.facing,
+          tunicColor: s.tunicColor,
+        });
+      } else if (snapVisuals) {
+        existing.vx = s.x;
+        existing.vz = s.z;
+        existing.facing = s.facing;
+      }
+    }
+
+    for (const [id, entry] of this.survivorRigs.entries()) {
+      if (!keepIds.has(id)) {
+        this.scene.remove(entry.rig.root);
+        entry.rig.disposeCustom();
+        this.survivorRigs.delete(id);
+      }
+    }
+  }
+
+  private disposeZoneGroup(group: THREE.Group) {
+    group.traverse((obj) => {
+      const m = obj as THREE.Mesh | THREE.Line;
+      if (m.geometry) m.geometry.dispose();
+      if (Array.isArray(m.material)) {
+        m.material.forEach((mat) => mat.dispose());
+      } else if (m.material) {
+        m.material.dispose();
+      }
+    });
+  }
+
+  private buildHomeZoneGroup(zone: HomeZone): THREE.Group {
+    const group = new THREE.Group();
+    const isOwn = Boolean(this.currentUserUid && zone.ownerUid === this.currentUserUid);
+    const ringColor = new THREE.Color(zone.color || '#e5a94c');
+
+    const segs = 64;
+    const outerPts: THREE.Vector3[] = [];
+    const innerPts: THREE.Vector3[] = [];
+    for (let i = 0; i < segs; i++) {
+      const a = (i / segs) * Math.PI * 2;
+      const ox = zone.x + Math.cos(a) * zone.radius;
+      const oz = zone.z + Math.sin(a) * zone.radius;
+      outerPts.push(new THREE.Vector3(ox, groundHeightAt(ox, oz) + 0.16, oz));
+
+      const ix = zone.x + Math.cos(a) * Math.max(1, zone.radius - 0.35);
+      const iz = zone.z + Math.sin(a) * Math.max(1, zone.radius - 0.35);
+      innerPts.push(new THREE.Vector3(ix, groundHeightAt(ix, iz) + 0.14, iz));
+    }
+
+    const outerGeo = new THREE.BufferGeometry().setFromPoints(outerPts);
+    const outerMat = new THREE.LineBasicMaterial({
+      color: ringColor,
+      transparent: true,
+      opacity: isOwn ? 0.92 : 0.72,
+    });
+    group.add(new THREE.LineLoop(outerGeo, outerMat));
+
+    const innerGeo = new THREE.BufferGeometry().setFromPoints(innerPts);
+    const innerMat = new THREE.LineBasicMaterial({
+      color: ringColor,
+      transparent: true,
+      opacity: isOwn ? 0.42 : 0.25,
+    });
+    group.add(new THREE.LineLoop(innerGeo, innerMat));
+
+    // Four cardinal boundary stakes so territory edges read clearly in 3D daylight & night
+    const stakeGeo = new THREE.CylinderGeometry(0.06, 0.09, 0.72, 6);
+    const orbGeo = new THREE.OctahedronGeometry(0.14, 0);
+    const stakeMat = new THREE.MeshStandardMaterial({ color: '#5c4632', roughness: 0.9 });
+    const orbMat = new THREE.MeshBasicMaterial({ color: ringColor });
+    for (let k = 0; k < 4; k++) {
+      const a = (k / 4) * Math.PI * 2 + Math.PI * 0.25;
+      const sx = zone.x + Math.cos(a) * zone.radius;
+      const sz = zone.z + Math.sin(a) * zone.radius;
+      const sy = groundHeightAt(sx, sz);
+      const stake = new THREE.Mesh(stakeGeo, stakeMat);
+      stake.position.set(sx, sy + 0.34, sz);
+      const orb = new THREE.Mesh(orbGeo, orbMat);
+      orb.position.set(sx, sy + 0.82, sz);
+      group.add(stake, orb);
+    }
+
+    return group;
+  }
+
+  private syncHomeZoneMeshes(forceRebuild = false) {
+    const keepIds = new Set<string>();
+    for (const zItem of this.homeZones) {
+      keepIds.add(zItem.id);
+      const isOwn = Boolean(this.currentUserUid && zItem.ownerUid === this.currentUserUid);
+      const key = `${zItem.x.toFixed(2)},${zItem.z.toFixed(2)},${zItem.radius.toFixed(2)},${zItem.color},${isOwn ? 1 : 0}`;
+      const existing = this.zoneVisuals.get(zItem.id);
+      if (forceRebuild || !existing || existing.key !== key) {
+        if (existing) {
+          this.scene.remove(existing.group);
+          this.disposeZoneGroup(existing.group);
+        }
+        const group = this.buildHomeZoneGroup(zItem);
+        this.scene.add(group);
+        this.zoneVisuals.set(zItem.id, { group, key });
+      }
+    }
+
+    for (const [id, entry] of this.zoneVisuals.entries()) {
+      if (!keepIds.has(id)) {
+        this.scene.remove(entry.group);
+        this.disposeZoneGroup(entry.group);
+        this.zoneVisuals.delete(id);
+      }
+    }
+  }
+
   private applyServerWorldState(state: ServerWorldState, isInit: boolean) {
     this.startedAtMs = state.startedAtMs;
     this.day = state.day;
@@ -607,24 +831,41 @@ export class HearthvaleEngine {
     this.savedCoords = state.savedCoords;
     this.liveWeather = state.liveWeather;
     this.chronicle = state.chronicle;
+    this.homeZones = Array.isArray(state.homeZones) ? state.homeZones : [];
 
-    const prevAlive = this.survivor.alive;
-    const prevWalk = this.survivor.walkCycle;
-    const prevSwing = this.survivor.workSwingPhase;
-    this.survivor = state.survivor;
-    // Keep smooth 60 FPS limb cycle phase instead of snapping on 4Hz tick
-    if (!isInit) {
-      this.survivor.walkCycle = prevWalk;
-      this.survivor.workSwingPhase = prevSwing;
-    } else {
-      this.visualSurvivorX = this.survivor.x;
-      this.visualSurvivorZ = this.survivor.z;
-      this.visualSurvivorFacing = this.survivor.facing;
+    const prevAnyAlive = this.survivors.some((s) => s.alive);
+    const prevPhases = new Map<string, { walk: number; swing: number }>();
+    for (const prev of this.survivors) {
+      prevPhases.set(prev.id, { walk: prev.walkCycle, swing: prev.workSwingPhase });
     }
 
-    if (this.phase === 'playing' && !this.survivor.alive && prevAlive) {
+    const incoming =
+      Array.isArray(state.survivors) && state.survivors.length > 0
+        ? state.survivors.map((s) => normalizeSurvivorState(s))
+        : [normalizeSurvivorState(state.survivor)];
+
+    if (!isInit) {
+      for (const s of incoming) {
+        const p = prevPhases.get(s.id);
+        if (p) {
+          s.walkCycle = p.walk;
+          s.workSwingPhase = p.swing;
+        }
+      }
+    }
+
+    this.survivors = incoming;
+    if (!this.survivors.some((s) => s.id === this.selectedSurvivorId)) {
+      this.selectedSurvivorId = (this.survivors.find((s) => s.alive) ?? this.survivors[0]).id;
+    }
+
+    this.reconcileSurvivorRigs(isInit);
+    this.syncHomeZoneMeshes(false);
+
+    const anyAliveNow = this.survivors.some((s) => s.alive);
+    if (this.phase === 'playing' && !anyAliveNow && prevAnyAlive) {
       this.phase = 'fallen';
-    } else if (this.phase === 'fallen' && this.survivor.alive) {
+    } else if (this.phase === 'fallen' && anyAliveNow) {
       this.phase = 'playing';
     }
 
@@ -793,6 +1034,20 @@ export class HearthvaleEngine {
         this.flashLight.position.set(fx.x, gy + 4, fx.z);
         this.flashLight.intensity = 18;
         if (canPlaySound) this.sound.playSmite(false);
+        break;
+      }
+      case 'social': {
+        this.godVfx.triggerSocialFx(fx.x, fx.z, fx.kind);
+        if (canPlaySound && (fx.kind === 'partner' || fx.kind === 'child')) {
+          this.sound.playBless(1.25);
+        }
+        break;
+      }
+      case 'zone_denied': {
+        this.godVfx.triggerZoneDenied(fx.x, fx.z);
+        this.zoneNotice = `Protected Home Zone of ${fx.ownerName}`;
+        this.zoneNoticeTimer = 3.5;
+        this.pushHud(true);
         break;
       }
       case 'sound': {
@@ -1018,7 +1273,9 @@ export class HearthvaleEngine {
         snowCover: this.snowCover,
         iceCover: this.iceCover,
         idCounter: this.idCounter,
-        survivor: this.survivor,
+        survivor: this.activeSurvivor,
+        survivors: this.survivors,
+        homeZones: this.homeZones,
         resources: this.resources,
         structures: this.structures,
         chronicle: this.chronicle.slice(0, 28),
@@ -1048,7 +1305,13 @@ export class HearthvaleEngine {
       this.snowCover = saved.snowCover || 0;
       this.iceCover = saved.iceCover || 0;
       this.idCounter = saved.idCounter || 100;
-      this.survivor = saved.survivor;
+      const restoredSurvivors =
+        Array.isArray(saved.survivors) && saved.survivors.length > 0
+          ? saved.survivors.map((s) => normalizeSurvivorState(s))
+          : [normalizeSurvivorState(saved.survivor)];
+      this.survivors = restoredSurvivors;
+      this.selectedSurvivorId = (this.survivors.find((s) => s.alive) ?? this.survivors[0]).id;
+      this.homeZones = Array.isArray(saved.homeZones) ? saved.homeZones : [];
       this.chronicle = Array.isArray(saved.chronicle) ? saved.chronicle : [];
       if (saved.lastCoords && (saved.coordsSource === 'manual' || saved.coordsSource === 'gps')) {
         this.savedCoords = saved.lastCoords;
@@ -1078,13 +1341,15 @@ export class HearthvaleEngine {
 
       // Catch up real-world elapsed time while the tab/app was closed!
       const elapsedSec = Math.min(7 * SECONDS_PER_DAY, Math.max(0, (Date.now() - saved.savedAtMs) / 1000));
-      if (elapsedSec >= 20 && this.survivor.alive) {
+      if (elapsedSec >= 20 && this.survivors.some((s) => s.alive)) {
         this.simulateOfflineElapsed(elapsedSec);
       }
 
       if (this.realTimeSynced) {
         this.timeOfDay = getLocalTimeOfDayInZone(this.timeZoneId);
       }
+      this.reconcileSurvivorRigs(true);
+      this.syncHomeZoneMeshes(true);
       this.syncSurvivorMesh(0);
       return true;
     } catch {
@@ -1101,7 +1366,7 @@ export class HearthvaleEngine {
       this.connectToServer();
       return;
     }
-    if (this.phase !== 'playing' || !this.survivor.alive || this.speed <= 0) return;
+    if (this.phase !== 'playing' || !this.survivors.some((s) => s.alive) || this.speed <= 0) return;
     const elapsedRealSec = (Date.now() - this.lastSaveMs) / 1000;
     if (elapsedRealSec >= 15) {
       this.simulateOfflineElapsed(Math.min(24 * 3600, elapsedRealSec * this.speed));
@@ -1111,21 +1376,22 @@ export class HearthvaleEngine {
   }
 
   private simulateOfflineElapsed(totalSimSec: number) {
-    const prevStructures = this.survivor.structuresBuilt;
+    const lead = this.activeSurvivor;
+    const prevStructures = lead.structuresBuilt;
     const stepSize = 30; // 30-second autonomous catch-up chunks
     let remaining = totalSimSec;
-    while (remaining > 0 && this.survivor.alive) {
+    while (remaining > 0 && this.survivors.some((s) => s.alive)) {
       const chunk = Math.min(stepSize, remaining);
       remaining -= chunk;
       this.stepSimulationCore(chunk, 0.05, true);
     }
-    const builtDelta = this.survivor.structuresBuilt - prevStructures;
+    const builtDelta = lead.structuresBuilt - prevStructures;
     const durLabel = formatDurationCompact(totalSimSec);
-    if (this.survivor.alive) {
+    if (lead.alive) {
       this.addChronicle(
         builtDelta > 0
-          ? `While you were away (${durLabel}), ${this.survivor.name} survived and completed ${builtDelta} structure${builtDelta > 1 ? 's' : ''}.`
-          : `While you were away (${durLabel}), ${this.survivor.name} kept living and adapting in Hearthvale.`,
+          ? `While you were away (${durLabel}), ${lead.name} survived and completed ${builtDelta} structure${builtDelta > 1 ? 's' : ''}.`
+          : `While you were away (${durLabel}), the valley residents kept living and adapting in Hearthvale.`,
         'milestone'
       );
     }
@@ -1201,6 +1467,7 @@ export class HearthvaleEngine {
         mesh.position.set(st.x, groundHeightAt(st.x, st.z), st.z);
       }
     }
+    this.syncHomeZoneMeshes(true);
     this.createPerimeterForest();
   }
 
@@ -1293,7 +1560,14 @@ export class HearthvaleEngine {
     this.wetness = this.weather === 'rain' || this.weather === 'storm' ? 0.75 : 0;
     this.chronicle = [];
     this.inspected = null;
-    this.survivor = createInitialSurvivor(1);
+    const alden = createInitialSurvivor(1, { name: 'Alden', x: 0.8, z: 1.4, tunicColor: RESIDENT_TUNIC_PALETTE[0] });
+    const mira = createInitialSurvivor(1, { name: 'Mira', x: -13.5, z: -10.5, tunicColor: RESIDENT_TUNIC_PALETTE[1] });
+    const rowan = createInitialSurvivor(1, { name: 'Rowan', x: 14.0, z: -9.0, tunicColor: RESIDENT_TUNIC_PALETTE[2] });
+    this.survivors = [alden, mira, rowan];
+    this.selectedSurvivorId = alden.id;
+    this.homeZones = [];
+    this.reconcileSurvivorRigs(true);
+    this.syncHomeZoneMeshes(true);
     this.syncSurvivorMesh(0);
 
     const spawnBatch = (kind: ResourceKind, count: number, minR: number, maxR: number) => {
@@ -1318,7 +1592,7 @@ export class HearthvaleEngine {
     spawnBatch('rock', 11, 7.5, 25);
 
     this.addChronicle(
-      `${this.survivor.name} arrived in Hearthvale (1:1 real-time synced to ${this.timeZoneId}).`,
+      `${alden.name}, ${mira.name}, and ${rowan.name} settled across Hearthvale (1:1 real-time synced to ${this.timeZoneId}).`,
       'milestone'
     );
     this.saveWorldState();
@@ -1448,9 +1722,75 @@ export class HearthvaleEngine {
   // PUBLIC API CALLED BY REACT HUD
   // =========================================================================
 
+  public setAuthSession(token: string | null, uid: string | null) {
+    this.authToken = token;
+    this.currentUserUid = uid;
+    this.syncHomeZoneMeshes(true);
+    this.sendToServer({ type: 'auth:token', token });
+    this.pushHud(true);
+  }
+
+  public setPlayerActionListener(cb?: (result: PlayerActionResult) => void) {
+    this.onPlayerActionResult = cb;
+  }
+
+  public focusCameraAt(x: number, z: number) {
+    const gy = groundHeightAt(x, z);
+    const dx = x - this.controls.target.x;
+    const dz = z - this.controls.target.z;
+    this.controls.target.set(x, gy + 1.2, z);
+    this.camera.position.x += dx;
+    this.camera.position.z += dz;
+  }
+
+  public selectSurvivor(id: string, focusCamera = true) {
+    const found = this.survivors.find((s) => s.id === id);
+    if (!found) return;
+    this.selectedSurvivorId = found.id;
+    if (focusCamera) {
+      this.focusCameraAt(found.x, found.z);
+    }
+    this.pushHud(true);
+  }
+
+  public cycleSurvivor(delta: number) {
+    if (this.survivors.length <= 1) return;
+    const idx = Math.max(0, this.survivors.findIndex((s) => s.id === this.selectedSurvivorId));
+    const nextIdx = (idx + delta + this.survivors.length) % this.survivors.length;
+    this.selectSurvivor(this.survivors[nextIdx].id, true);
+  }
+
+  public startPlacementMode(mode: PlacementMode, draft: PlacementDraft) {
+    this.sound.unlock();
+    this.placementMode = mode;
+    this.pendingPlacementDraft = draft;
+    if (mode !== 'none') {
+      this.activeTool = 'observe';
+    }
+    this.pushHud(true);
+  }
+
+  public cancelPlacementMode() {
+    this.placementMode = 'none';
+    this.pendingPlacementDraft = null;
+    this.hoverReticle.visible = false;
+    this.pushHud(true);
+  }
+
+  public requestAutoSpawnSurvivor(draft: PlacementDraft): boolean {
+    this.sound.unlock();
+    this.cancelPlacementMode();
+    return this.sendToServer({
+      type: 'player:spawnSurvivor',
+      survivorName: draft.survivorName,
+      tunicColor: draft.tunicColor,
+      zoneLabel: draft.zoneLabel,
+    });
+  }
+
   public startGame() {
     this.sound.unlock();
-    this.phase = this.survivor.alive ? 'playing' : 'fallen';
+    this.phase = this.survivors.some((s) => s.alive) ? 'playing' : 'fallen';
     this.pushHud(true);
   }
 
@@ -1487,6 +1827,10 @@ export class HearthvaleEngine {
 
   public setTool(tool: GodTool) {
     this.sound.unlock();
+    if (this.placementMode !== 'none') {
+      this.placementMode = 'none';
+      this.pendingPlacementDraft = null;
+    }
     this.activeTool = tool;
     if (tool === 'observe') {
       this.hoverReticle.visible = false;
@@ -1552,15 +1896,17 @@ export class HearthvaleEngine {
       this.pushHud(true);
       return;
     }
-    const nextGen = this.survivor.generation + 1;
-    this.survivor = createInitialSurvivor(nextGen);
-    this.survivor.x = 1.2;
-    this.survivor.z = 1.6;
+    const lead = this.activeSurvivor;
+    const nextGen = lead.generation + 1;
+    const reborn = createInitialSurvivor(nextGen, { x: 1.2, z: 1.6, tunicColor: lead.tunicColor });
+    this.survivors = [reborn, ...this.survivors.filter((s) => s.alive)];
+    this.selectedSurvivorId = reborn.id;
+    this.reconcileSurvivorRigs(true);
     this.phase = 'playing';
     this.speed = 1;
     this.realTimeSynced = true;
     this.addChronicle(
-      `${this.survivor.name} (Generation ${nextGen}) wandered into the valley to carry on the legacy.`,
+      `${reborn.name} (Generation ${nextGen}) wandered into the valley to carry on the legacy.`,
       'milestone'
     );
     this.sound.playBless(1.1);
@@ -1606,6 +1952,16 @@ export class HearthvaleEngine {
       return;
     }
 
+    // Check protected Home Zones locally before showing optimistic tool VFX
+    const blockingZone = this.getLocalBlockingHomeZone(x, z, tool === 'meteor' ? 4.8 : 0.4);
+    if (blockingZone) {
+      this.godVfx.triggerZoneDenied(x, z);
+      this.zoneNotice = `Protected Home Zone of ${blockingZone.ownerName}`;
+      this.zoneNoticeTimer = 3.5;
+      this.pushHud(true);
+      return;
+    }
+
     if (this.sendToServer({ type: 'god:power', tool, x, z })) {
       // Zero-latency particle & shockwave visual feedback at the exact click location
       this.godVfx.triggerToolClick(tool, x, z);
@@ -1617,15 +1973,16 @@ export class HearthvaleEngine {
       return;
     }
 
+    const lead = this.activeSurvivor;
     if (tool === 'tree') {
       const kind: ResourceKind = Math.random() > 0.45 ? 'pine' : 'oak';
       this.spawnResource(kind, x, z, true, false);
       this.godVfx.triggerBlessing(kind, x, z);
       this.sound.playBless(1.0);
-      this.survivor.blessingsReceived++;
-      if (Math.hypot(this.survivor.x - x, this.survivor.z - z) < 15 && this.survivor.alive) {
-        this.survivor.thought = 'A towering tree sprouted right before my eyes!';
-        this.survivor.needs.mood = Math.min(100, this.survivor.needs.mood + 6);
+      lead.blessingsReceived++;
+      if (Math.hypot(lead.x - x, lead.z - z) < 15 && lead.alive) {
+        lead.thought = 'A towering tree sprouted right before my eyes!';
+        lead.needs.mood = Math.min(100, lead.needs.mood + 6);
       }
       this.addChronicle(`A lush ${kind === 'pine' ? 'pine' : 'oak'} tree sprouted in the meadow.`, 'blessing');
       this.saveWorldState();
@@ -1637,10 +1994,10 @@ export class HearthvaleEngine {
       this.spawnResource('berries', x, z, true, false);
       this.godVfx.triggerBlessing('berries', x, z);
       this.sound.playBless(1.18);
-      this.survivor.blessingsReceived++;
-      if (this.survivor.alive) {
-        this.survivor.thought = 'Fresh berry bushes bloomed nearby! I will not starve.';
-        this.survivor.needs.mood = Math.min(100, this.survivor.needs.mood + 9);
+      lead.blessingsReceived++;
+      if (lead.alive) {
+        lead.thought = 'Fresh berry bushes bloomed nearby! I will not starve.';
+        lead.needs.mood = Math.min(100, lead.needs.mood + 9);
       }
       this.addChronicle(`A wild berry bush blossomed in the valley.`, 'blessing');
       this.saveWorldState();
@@ -1662,9 +2019,9 @@ export class HearthvaleEngine {
       this.spawnResource('crate', x, z, true, false);
       this.godVfx.triggerBlessing('crate', x, z);
       this.sound.playBless(1.32);
-      if (this.survivor.alive) {
-        this.survivor.thought = 'A supply crate fell from the heavens! I should open it.';
-        this.survivor.decisionCooldown = 0;
+      if (lead.alive) {
+        lead.thought = 'A supply crate fell from the heavens! I should open it.';
+        lead.decisionCooldown = 0;
       }
       this.addChronicle(`A blessed supply crate descended into the clearing.`, 'blessing');
       this.saveWorldState();
@@ -1830,43 +2187,49 @@ export class HearthvaleEngine {
       this.inspected = null;
     }
 
-    if (this.survivor.alive) {
-      this.survivor.disastersEndured++;
-      this.survivor.needs.mood = Math.max(5, this.survivor.needs.mood - 24);
-      this.survivor.action = 'grieving';
-      this.survivor.actionLabel = `Surveying ruined ${bpName}`;
-      this.survivor.thought = `My ${bpName} is gone! Hours of work shattered... I will have to rebuild.`;
-      this.survivor.targetX = st.x + 1.8;
-      this.survivor.targetZ = st.z + 1.8;
-      this.survivor.targetEntityId = null;
-      this.survivor.actionTimer = 45;
-      this.survivor.decisionCooldown = 0.5;
+    for (const s of this.survivors) {
+      if (!s.alive) continue;
+      if (st.householdId && s.householdId !== st.householdId && Math.hypot(s.x - st.x, s.z - st.z) > 10) {
+        continue;
+      }
+      s.disastersEndured++;
+      s.needs.mood = Math.max(5, s.needs.mood - 24);
+      s.action = 'grieving';
+      s.actionLabel = `Surveying ruined ${bpName}`;
+      s.thought = `My ${bpName} is gone! Hours of work shattered... I will have to rebuild.`;
+      s.targetX = st.x + 1.8;
+      s.targetZ = st.z + 1.8;
+      s.targetEntityId = null;
+      s.actionTimer = 45;
+      s.decisionCooldown = 0.5;
     }
   }
 
   private applyDisasterShockToSurvivor(x: number, z: number, radius: number, maxDamage: number) {
-    if (!this.survivor.alive) return;
-    const d = Math.hypot(this.survivor.x - x, this.survivor.z - z);
-    if (d < radius) {
-      const falloff = 1 - d / radius;
-      const dmg = Math.round(maxDamage * falloff);
-      if (dmg > 4) {
-        this.survivor.needs.health = Math.max(0, this.survivor.needs.health - dmg);
-        this.survivor.hitFlash = 1.0;
-      }
-      this.survivor.needs.mood = Math.max(5, this.survivor.needs.mood - 18);
-      const awayX = this.survivor.x - x || 1;
-      const awayZ = this.survivor.z - z || 1;
-      const len = Math.hypot(awayX, awayZ) || 1;
-      const fleeX = this.survivor.x + (awayX / len) * 6.5;
-      const fleeZ = this.survivor.z + (awayZ / len) * 6.5;
-      if (isWalkable(fleeX, fleeZ)) {
-        this.survivor.action = 'fleeing';
-        this.survivor.actionLabel = 'Fleeing divine strike';
-        this.survivor.thought = 'The heavens are angry! Take cover!';
-        this.survivor.targetX = fleeX;
-        this.survivor.targetZ = fleeZ;
-        this.survivor.actionTimer = 18;
+    for (const s of this.survivors) {
+      if (!s.alive) continue;
+      const d = Math.hypot(s.x - x, s.z - z);
+      if (d < radius) {
+        const falloff = 1 - d / radius;
+        const dmg = Math.round(maxDamage * falloff);
+        if (dmg > 4) {
+          s.needs.health = Math.max(0, s.needs.health - dmg);
+          s.hitFlash = 1.0;
+        }
+        s.needs.mood = Math.max(5, s.needs.mood - 18);
+        const awayX = s.x - x || 1;
+        const awayZ = s.z - z || 1;
+        const len = Math.hypot(awayX, awayZ) || 1;
+        const fleeX = s.x + (awayX / len) * 6.5;
+        const fleeZ = s.z + (awayZ / len) * 6.5;
+        if (isWalkable(fleeX, fleeZ)) {
+          s.action = 'fleeing';
+          s.actionLabel = 'Fleeing divine strike';
+          s.thought = 'The heavens are angry! Take cover!';
+          s.targetX = fleeX;
+          s.targetZ = fleeZ;
+          s.actionTimer = 18;
+        }
       }
     }
   }
@@ -2106,8 +2469,10 @@ export class HearthvaleEngine {
 
     // 1. Advance Real-Time Clock (1:1 synced to user timezone, or accelerated in time-lapse)
     const dayDelta = simDt / SECONDS_PER_DAY;
-    if (this.survivor.alive) {
-      this.survivor.ageDays += dayDelta;
+    for (const s of this.survivors) {
+      if (s.alive) {
+        s.ageDays += dayDelta;
+      }
     }
 
     if (this.realTimeSynced && !isOfflineCatchup) {
@@ -2244,77 +2609,107 @@ export class HearthvaleEngine {
       }
     }
 
-    // 5. Step Autonomous Survivor AI
-    stepSurvivorAI(simDt, visualDt, {
-      day: this.day,
-      timeOfDay: this.timeOfDay,
-      temperatureC,
-      weather: this.weather,
-      conditionText: this.getCurrentConditionText(),
-      snowCover: this.snowCover,
-      iceCover: this.iceCover,
-      isOfflineCatchup,
-      resources: this.resources,
-      structures: this.structures,
-      survivor: this.survivor,
-      addChronicle: (text, tone) => this.addChronicle(text, tone),
-      onStructurePlanned: (st) => {
-        this.structures.push(st);
-        this.addStructureMesh(st);
-      },
-      onStructureCompleted: (st) => {
-        if (!isOfflineCatchup) {
-          const gy = groundHeightAt(st.x, st.z);
-          this.emitParticles(st.x, gy + 1.2, st.z, 22, '#f5d27a', 4.2, 5.5, 11, 0.85);
-        }
-        this.addChronicle(
-          `${this.survivor.name} completed a ${STRUCTURE_BLUEPRINTS[st.kind].name}!`,
-          'milestone'
-        );
-      },
-      onResourceHarvested: (res, depleted) => {
-        if (!isOfflineCatchup) {
-          const gy = groundHeightAt(res.x, res.z);
-          const col = res.kind === 'berries' ? '#d43b51' : res.kind === 'rock' ? '#959ba0' : '#8a623f';
-          this.emitParticles(res.x, gy + 0.9, res.z, depleted ? 18 : 7, col, 3.6, 4.2, 13, 0.72);
-        }
-        if (depleted) {
-          this.removeResource(res);
-        }
-      },
-      onActionSound: (kind) => {
-        if (this.phase !== 'playing' || isOfflineCatchup) return;
-        if (kind === 'complete') this.sound.playBuildComplete();
-        else this.sound.playChop();
-      },
-      onSurvivorDied: (cause) => {
-        this.addChronicle(`${this.survivor.name} perished from ${cause} on Day ${this.day}.`, 'danger');
-        const grave: WorldStructure = {
-          id: this.nextId('grave'),
-          kind: 'gravestone',
-          x: this.survivor.x,
-          z: this.survivor.z,
-          rotation: 0,
-          hp: 500,
-          maxHp: 500,
-          buildProgress: 1,
-          woodRequired: 0,
-          stoneRequired: 0,
-          woodDelivered: 0,
-          stoneDelivered: 0,
-          cropGrowth: 0,
-          fuel: 0,
-          builtAtDay: this.day,
-          label: `${this.survivor.name} (Day 1–${this.day})`,
-        };
-        this.structures.push(grave);
-        this.addStructureMesh(grave);
-        this.phase = 'fallen';
-        this.saveWorldState();
-        this.pushHud(true);
-      },
-      nextId: (prefix) => this.nextId(prefix),
-    });
+    // 5. Step Autonomous Residents AI (Offline Fallback)
+    const snapshotList = [...this.survivors];
+    for (const resident of snapshotList) {
+      stepSurvivorAI(simDt, visualDt, {
+        day: this.day,
+        timeOfDay: this.timeOfDay,
+        temperatureC,
+        weather: this.weather,
+        conditionText: this.getCurrentConditionText(),
+        snowCover: this.snowCover,
+        iceCover: this.iceCover,
+        isOfflineCatchup,
+        resources: this.resources,
+        structures: this.structures,
+        survivor: resident,
+        allSurvivors: this.survivors,
+        addChronicle: (text, tone) => this.addChronicle(text, tone),
+        onStructurePlanned: (st) => {
+          this.structures.push(st);
+          this.addStructureMesh(st);
+        },
+        onStructureCompleted: (st) => {
+          if (!isOfflineCatchup) {
+            const gy = groundHeightAt(st.x, st.z);
+            this.emitParticles(st.x, gy + 1.2, st.z, 22, '#f5d27a', 4.2, 5.5, 11, 0.85);
+          }
+          this.addChronicle(
+            `${resident.name} completed a ${STRUCTURE_BLUEPRINTS[st.kind].name}!`,
+            'milestone'
+          );
+        },
+        onResourceHarvested: (res, depleted) => {
+          if (!isOfflineCatchup) {
+            const gy = groundHeightAt(res.x, res.z);
+            const col = res.kind === 'berries' ? '#d43b51' : res.kind === 'rock' ? '#959ba0' : '#8a623f';
+            this.emitParticles(res.x, gy + 0.9, res.z, depleted ? 18 : 7, col, 3.6, 4.2, 13, 0.72);
+          }
+          if (depleted) {
+            this.removeResource(res);
+          }
+        },
+        onActionSound: (kind) => {
+          if (this.phase !== 'playing' || isOfflineCatchup) return;
+          if (kind === 'complete') this.sound.playBuildComplete();
+          else this.sound.playChop();
+        },
+        onSocialEncounter: (a, b, kind) => {
+          if (!isOfflineCatchup) {
+            this.godVfx.triggerSocialFx((a.x + b.x) * 0.5, (a.z + b.z) * 0.5, kind);
+          }
+        },
+        onWelcomeFamilyMember: (parentA, parentB, x, z) => {
+          if (this.survivors.filter((s) => s.alive).length >= 12) return;
+          const child = createInitialSurvivor(Math.max(parentA.generation, parentB.generation) + 1, {
+            id: this.nextId('survivor'),
+            x,
+            z,
+            tunicColor: RESIDENT_TUNIC_PALETTE[this.survivors.length % RESIDENT_TUNIC_PALETTE.length],
+            householdId: parentA.householdId,
+            ownerUid: parentA.ownerUid ?? parentB.ownerUid,
+            ownerName: parentA.ownerName ?? parentB.ownerName,
+          });
+          this.survivors.push(child);
+          this.reconcileSurvivorRigs(true);
+          this.addChronicle(
+            `${parentA.name} and ${parentB.name} welcomed ${child.name} into their family homestead!`,
+            'milestone'
+          );
+        },
+        onSurvivorDied: (fallen, cause) => {
+          this.addChronicle(`${fallen.name} perished from ${cause} on Day ${this.day}.`, 'danger');
+          const grave: WorldStructure = {
+            id: this.nextId('grave'),
+            kind: 'gravestone',
+            x: fallen.x,
+            z: fallen.z,
+            rotation: 0,
+            hp: 500,
+            maxHp: 500,
+            buildProgress: 1,
+            woodRequired: 0,
+            stoneRequired: 0,
+            woodDelivered: 0,
+            stoneDelivered: 0,
+            cropGrowth: 0,
+            fuel: 0,
+            builtAtDay: this.day,
+            householdId: fallen.householdId,
+            label: `${fallen.name} (Day 1–${this.day})`,
+          };
+          this.structures.push(grave);
+          this.addStructureMesh(grave);
+          if (!this.survivors.some((s) => s.alive)) {
+            this.phase = 'fallen';
+          }
+          this.saveWorldState();
+          this.pushHud(true);
+        },
+        nextId: (prefix) => this.nextId(prefix),
+      });
+    }
   }
 
   private stepSimulation(dt: number) {
@@ -2446,9 +2841,13 @@ export class HearthvaleEngine {
       this.campfireLight.intensity = 0;
     }
 
-    if (this.survivor.alive && this.survivor.toolVisual === 'torch') {
-      const sy = groundHeightAt(this.survivor.x, this.survivor.z);
-      this.torchLight.position.set(this.survivor.x, sy + 1.5, this.survivor.z);
+    const torchBearer =
+      (this.activeSurvivor.alive && this.activeSurvivor.toolVisual === 'torch'
+        ? this.activeSurvivor
+        : this.survivors.find((s) => s.alive && s.toolVisual === 'torch')) || null;
+    if (torchBearer) {
+      const sy = groundHeightAt(torchBearer.x, torchBearer.z);
+      this.torchLight.position.set(torchBearer.x, sy + 1.5, torchBearer.z);
       this.torchLight.intensity = 3.2 + Math.sin(this.simTime * 18) * 0.3;
     } else {
       this.torchLight.intensity = 0;
@@ -2459,79 +2858,92 @@ export class HearthvaleEngine {
   }
 
   private syncSurvivorMesh(dt: number) {
-    const s = this.survivor;
-    const rig = this.survivorRig;
-    rig.root.visible = s.alive;
-    if (!s.alive) return;
+    const selectedId = this.activeSurvivor.id;
+    for (const s of this.survivors) {
+      const entry = this.survivorRigs.get(s.id);
+      if (!entry) continue;
+      const { rig } = entry;
+      rig.root.visible = s.alive;
+      if (!s.alive) continue;
 
-    if (this.serverConnected && dt > 0) {
-      this.visualSurvivorX = THREE.MathUtils.damp(this.visualSurvivorX, s.x, 10, dt);
-      this.visualSurvivorZ = THREE.MathUtils.damp(this.visualSurvivorZ, s.z, 10, dt);
-      const diff = Math.atan2(
-        Math.sin(s.facing - this.visualSurvivorFacing),
-        Math.cos(s.facing - this.visualSurvivorFacing)
-      );
-      this.visualSurvivorFacing += diff * Math.min(1, dt * 10);
-    } else {
-      this.visualSurvivorX = s.x;
-      this.visualSurvivorZ = s.z;
-      this.visualSurvivorFacing = s.facing;
-    }
+      if (this.serverConnected && dt > 0) {
+        entry.vx = THREE.MathUtils.damp(entry.vx, s.x, 10, dt);
+        entry.vz = THREE.MathUtils.damp(entry.vz, s.z, 10, dt);
+        const diff = Math.atan2(Math.sin(s.facing - entry.facing), Math.cos(s.facing - entry.facing));
+        entry.facing += diff * Math.min(1, dt * 10);
+      } else {
+        entry.vx = s.x;
+        entry.vz = s.z;
+        entry.facing = s.facing;
+      }
 
-    const gy = groundHeightAt(this.visualSurvivorX, this.visualSurvivorZ);
-    rig.root.position.set(this.visualSurvivorX, gy, this.visualSurvivorZ);
-    rig.root.rotation.y = this.visualSurvivorFacing;
-    rig.setVisuals(s.carryVisual, s.toolVisual);
+      const gy = groundHeightAt(entry.vx, entry.vz);
+      rig.root.position.set(entry.vx, gy, entry.vz);
+      rig.root.rotation.y = entry.facing;
+      rig.setVisuals(s.carryVisual, s.toolVisual);
+      rig.setSelected(s.id === selectedId);
 
-    const moving = Math.hypot(s.targetX - s.x, s.targetZ - s.z) > 1.0 && s.action !== 'sleeping';
-    const working =
-      s.action === 'chopping' ||
-      s.action === 'mining' ||
-      s.action === 'building' ||
-      s.action === 'repairing' ||
-      s.action === 'foraging';
+      const moving = Math.hypot(s.targetX - s.x, s.targetZ - s.z) > 1.0 && s.action !== 'sleeping';
+      const working =
+        s.action === 'chopping' ||
+        s.action === 'mining' ||
+        s.action === 'building' ||
+        s.action === 'repairing' ||
+        s.action === 'foraging';
+      const social = s.action === 'socializing' || s.action === 'trading';
 
-    if (this.serverConnected && dt > 0) {
-      if (moving) s.walkCycle += dt * 7.5;
-      if (working) s.workSwingPhase += dt * 7.0;
-    }
+      if (this.serverConnected && dt > 0) {
+        if (moving) s.walkCycle += dt * 7.5;
+        if (working) s.workSwingPhase += dt * 7.0;
+      }
 
-    if (s.action === 'sleeping') {
-      rig.bodyPivot.position.y = -0.22;
-      rig.bodyPivot.rotation.x = 0.25;
-      rig.leftLeg.rotation.x = -0.8;
-      rig.rightLeg.rotation.x = -0.8;
-      rig.leftArm.rotation.x = -0.35;
-      rig.rightArm.rotation.x = -0.35;
-      rig.head.rotation.x = 0.32;
-    } else if (moving) {
-      const stride = Math.sin(s.walkCycle);
-      rig.bodyPivot.position.y = Math.abs(Math.cos(s.walkCycle)) * 0.08;
-      rig.bodyPivot.rotation.x = 0.08;
-      rig.leftLeg.rotation.x = stride * 0.65;
-      rig.rightLeg.rotation.x = -stride * 0.65;
-      rig.leftArm.rotation.x = -stride * 0.55;
-      rig.rightArm.rotation.x = s.toolVisual === 'torch' ? -1.05 : stride * 0.55;
-      rig.head.rotation.x = 0;
-    } else if (working) {
-      const swing = Math.sin(s.workSwingPhase);
-      rig.bodyPivot.position.y = 0;
-      rig.bodyPivot.rotation.x = 0.14 + Math.max(0, swing) * 0.14;
-      rig.leftLeg.rotation.x = 0;
-      rig.rightLeg.rotation.x = 0;
-      rig.rightArm.rotation.x = -1.25 + swing * 0.95;
-      rig.leftArm.rotation.x = -0.35 + swing * 0.25;
-      rig.head.rotation.x = 0.12;
-    } else {
-      const breath = Math.sin(this.simTime * 2.4);
-      rig.bodyPivot.position.y = breath * 0.025;
-      rig.bodyPivot.rotation.x = 0;
-      rig.leftLeg.rotation.x = THREE.MathUtils.damp(rig.leftLeg.rotation.x, 0, 8, dt || 0.016);
-      rig.rightLeg.rotation.x = THREE.MathUtils.damp(rig.rightLeg.rotation.x, 0, 8, dt || 0.016);
-      rig.leftArm.rotation.x = THREE.MathUtils.damp(rig.leftArm.rotation.x, 0, 8, dt || 0.016);
-      rig.rightArm.rotation.x = THREE.MathUtils.damp(rig.rightArm.rotation.x, 0, 8, dt || 0.016);
-      rig.head.rotation.y = Math.sin(this.simTime * 0.9) * 0.18;
-      rig.head.rotation.x = s.action === 'praying' ? -0.35 : 0;
+      if (s.action === 'sleeping') {
+        rig.bodyPivot.position.y = -0.22;
+        rig.bodyPivot.rotation.x = 0.25;
+        rig.leftLeg.rotation.x = -0.8;
+        rig.rightLeg.rotation.x = -0.8;
+        rig.leftArm.rotation.x = -0.35;
+        rig.rightArm.rotation.x = -0.35;
+        rig.head.rotation.x = 0.32;
+      } else if (moving) {
+        const stride = Math.sin(s.walkCycle);
+        rig.bodyPivot.position.y = Math.abs(Math.cos(s.walkCycle)) * 0.08;
+        rig.bodyPivot.rotation.x = 0.08;
+        rig.leftLeg.rotation.x = stride * 0.65;
+        rig.rightLeg.rotation.x = -stride * 0.65;
+        rig.leftArm.rotation.x = -stride * 0.55;
+        rig.rightArm.rotation.x = s.toolVisual === 'torch' ? -1.05 : stride * 0.55;
+        rig.head.rotation.x = 0;
+      } else if (working) {
+        const swing = Math.sin(s.workSwingPhase);
+        rig.bodyPivot.position.y = 0;
+        rig.bodyPivot.rotation.x = 0.14 + Math.max(0, swing) * 0.14;
+        rig.leftLeg.rotation.x = 0;
+        rig.rightLeg.rotation.x = 0;
+        rig.rightArm.rotation.x = -1.25 + swing * 0.95;
+        rig.leftArm.rotation.x = -0.35 + swing * 0.25;
+        rig.head.rotation.x = 0.12;
+      } else if (social) {
+        const nod = Math.sin(this.simTime * 5.2 + s.x);
+        rig.bodyPivot.position.y = Math.abs(nod) * 0.03;
+        rig.bodyPivot.rotation.x = 0;
+        rig.leftLeg.rotation.x = 0;
+        rig.rightLeg.rotation.x = 0;
+        rig.leftArm.rotation.x = -0.45 + nod * 0.28;
+        rig.rightArm.rotation.x = -0.55 - nod * 0.32;
+        rig.head.rotation.x = nod * 0.16;
+        rig.head.rotation.y = Math.sin(this.simTime * 2.1 + s.z) * 0.22;
+      } else {
+        const breath = Math.sin(this.simTime * 2.4 + s.x * 0.5);
+        rig.bodyPivot.position.y = breath * 0.025;
+        rig.bodyPivot.rotation.x = 0;
+        rig.leftLeg.rotation.x = THREE.MathUtils.damp(rig.leftLeg.rotation.x, 0, 8, dt || 0.016);
+        rig.rightLeg.rotation.x = THREE.MathUtils.damp(rig.rightLeg.rotation.x, 0, 8, dt || 0.016);
+        rig.leftArm.rotation.x = THREE.MathUtils.damp(rig.leftArm.rotation.x, 0, 8, dt || 0.016);
+        rig.rightArm.rotation.x = THREE.MathUtils.damp(rig.rightArm.rotation.x, 0, 8, dt || 0.016);
+        rig.head.rotation.y = Math.sin(this.simTime * 0.9 + s.z * 0.3) * 0.18;
+        rig.head.rotation.x = s.action === 'praying' ? -0.35 : 0;
+      }
     }
   }
 
@@ -2743,9 +3155,10 @@ export class HearthvaleEngine {
       return;
     }
 
-    if (this.followSurvivor && this.survivor.alive) {
-      const gy = groundHeightAt(this.survivor.x, this.survivor.z);
-      _vec3b.set(this.survivor.x, gy + 1.2, this.survivor.z);
+    const targetS = this.activeSurvivor;
+    if (this.followSurvivor && targetS.alive) {
+      const gy = groundHeightAt(targetS.x, targetS.z);
+      _vec3b.set(targetS.x, gy + 1.2, targetS.z);
       const prevTargetX = this.controls.target.x;
       const prevTargetZ = this.controls.target.z;
       this.controls.target.x = THREE.MathUtils.damp(this.controls.target.x, _vec3b.x, 5, dt);
@@ -2773,6 +3186,15 @@ export class HearthvaleEngine {
     const rawDt = (now - this.lastFrameMs) / 1000;
     this.lastFrameMs = now;
     const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+
+    if (this.zoneNoticeTimer > 0) {
+      this.zoneNoticeTimer -= dt;
+      if (this.zoneNoticeTimer <= 0) {
+        this.zoneNotice = null;
+        this.zoneNoticeTimer = 0;
+        this.pushHud(true);
+      }
+    }
 
     if (this.hitstopTimer > 0) {
       this.hitstopTimer -= dt;
@@ -2841,7 +3263,7 @@ export class HearthvaleEngine {
   }
 
   private handlePointerMove(e: PointerEvent) {
-    if (this.phase !== 'playing' || this.activeTool === 'observe') {
+    if (this.phase !== 'playing' || (this.activeTool === 'observe' && this.placementMode === 'none')) {
       this.hoverReticle.visible = false;
       return;
     }
@@ -2855,15 +3277,28 @@ export class HearthvaleEngine {
     if (hits.length > 0) {
       const pt = hits[0].point;
       this.hoverPoint.copy(pt);
+      if (this.placementMode !== 'none') {
+        this.hoverValid = this.canPlaceZoneAt(pt.x, pt.z);
+        this.hoverReticle.visible = true;
+        this.hoverReticle.position.set(pt.x, pt.y + 0.14, pt.z);
+        const radScale = HOME_ZONE_DEFAULT_RADIUS / 1.1;
+        this.hoverReticle.scale.set(radScale, 1, radScale);
+        this.reticleMat.color.set(this.hoverValid ? '#34d399' : '#ef4444');
+        return;
+      }
+
       const inBounds = Math.hypot(pt.x, pt.z) <= PLAYABLE_RADIUS;
       const isDestructive = this.activeTool === 'smite' || this.activeTool === 'meteor';
-      this.hoverValid = isDestructive ? inBounds : isWalkable(pt.x, pt.z);
+      const blocked = Boolean(
+        this.getLocalBlockingHomeZone(pt.x, pt.z, this.activeTool === 'meteor' ? 4.8 : 0.4)
+      );
+      this.hoverValid = !blocked && (isDestructive ? inBounds : isWalkable(pt.x, pt.z));
       this.hoverReticle.visible = true;
       this.hoverReticle.position.set(pt.x, pt.y + 0.08, pt.z);
       const rad = this.activeTool === 'meteor' ? 3.2 : this.activeTool === 'smite' ? 1.5 : 1.05;
       this.hoverReticle.scale.set(rad, 1, rad);
       this.reticleMat.color.set(
-        !this.hoverValid ? '#94a3b8' : isDestructive ? '#ef4444' : '#34d399'
+        blocked ? '#f59e0b' : !this.hoverValid ? '#94a3b8' : isDestructive ? '#ef4444' : '#34d399'
       );
     } else {
       this.hoverReticle.visible = false;
@@ -2879,6 +3314,42 @@ export class HearthvaleEngine {
     this.updatePointerNdc(e);
     this.raycaster.setFromCamera(this.pointerNdc, this.camera);
 
+    // Placement Mode: Click valley terrain to spawn Player AI or claim/move Home Zone
+    if (this.placementMode !== 'none') {
+      const hits = this.raycaster.intersectObject(this.terrain.mesh, false);
+      if (hits.length > 0) {
+        const pt = hits[0].point;
+        if (!this.canPlaceZoneAt(pt.x, pt.z)) {
+          this.godVfx.triggerZoneDenied(pt.x, pt.z);
+          this.zoneNotice = 'Pick an open, walkable area away from other Home Zones';
+          this.zoneNoticeTimer = 3.2;
+          this.pushHud(true);
+          return;
+        }
+        const draft = this.pendingPlacementDraft;
+        if (this.placementMode === 'spawn_agent' && draft) {
+          this.sendToServer({
+            type: 'player:spawnSurvivor',
+            survivorName: draft.survivorName,
+            tunicColor: draft.tunicColor,
+            zoneLabel: draft.zoneLabel,
+            x: pt.x,
+            z: pt.z,
+          });
+        } else if (this.placementMode === 'claim_zone' && draft) {
+          this.sendToServer({
+            type: 'zone:claim',
+            label: draft.zoneLabel,
+            color: draft.tunicColor,
+            x: pt.x,
+            z: pt.z,
+          });
+        }
+        this.cancelPlacementMode();
+      }
+      return;
+    }
+
     if (this.activeTool !== 'observe') {
       const hits = this.raycaster.intersectObject(this.terrain.mesh, false);
       if (hits.length > 0) {
@@ -2888,18 +3359,19 @@ export class HearthvaleEngine {
     }
 
     const targets: THREE.Object3D[] = [
-      this.survivorRig.root,
+      ...Array.from(this.survivorRigs.values()).map((entry) => entry.rig.root),
       ...Array.from(this.structureMeshes.values()),
       ...Array.from(this.resourceMeshes.values()),
     ];
     const hits = this.raycaster.intersectObjects(targets, true);
     if (hits.length > 0) {
       let obj: THREE.Object3D | null = hits[0].object;
-      while (obj && !obj.userData?.entityKind && obj !== this.survivorRig.root) {
+      while (obj && !obj.userData?.entityKind) {
         obj = obj.parent;
       }
-      if (obj === this.survivorRig.root) {
-        this.inspectSurvivor();
+      if (obj?.userData?.entityKind === 'survivor') {
+        this.selectSurvivor(obj.userData.entityId, false);
+        this.inspectSurvivor(obj.userData.entityId);
       } else if (obj?.userData?.entityKind === 'structure') {
         this.inspectStructure(obj.userData.entityId);
       } else if (obj?.userData?.entityKind === 'resource') {
@@ -2911,8 +3383,8 @@ export class HearthvaleEngine {
     }
   }
 
-  private inspectSurvivor() {
-    this.inspectSurvivorQuiet();
+  private inspectSurvivor(id?: string) {
+    this.inspectSurvivorQuiet(id);
     this.pushHud(true);
   }
 
@@ -2988,18 +3460,19 @@ export class HearthvaleEngine {
     this.lastHudPush = now;
 
     if (this.inspected?.kind === 'survivor') {
-      this.inspectSurvivorQuiet();
+      this.inspectSurvivorQuiet(this.inspected.id);
     } else if (this.inspected?.kind === 'structure') {
       this.inspectStructureQuiet(this.inspected.id);
     }
 
-    const s = this.survivor;
+    const s = this.activeSurvivor;
     const completedStructures = this.structures.filter(
       (st) => st.buildProgress >= 1 && st.kind !== 'gravestone'
     ).length;
 
     const { points: climateForecast, advisory: climateAdvisory } = this.buildClimateForecast();
     const tempC = this.computeCurrentTemperatureC();
+    const friendsCount = Object.values(s.relationships || {}).filter((v) => v >= 20).length;
 
     this.onHudUpdate({
       phase: this.phase,
@@ -3025,11 +3498,33 @@ export class HearthvaleEngine {
       locationLocked: this.locationLocked,
       activeBuildStatus: this.getActiveBuildStatus(),
       activeTool: this.activeTool,
+      placementMode: this.placementMode,
+      zoneNotice: this.zoneNotice,
       followSurvivor: this.followSurvivor,
       muted: this.sound.isMuted(),
+      selectedSurvivorId: s.id,
+      survivorsSummary: this.survivors.map((res) => ({
+        id: res.id,
+        name: res.name,
+        alive: res.alive,
+        tunicColor: res.tunicColor,
+        ownerUid: res.ownerUid,
+        ownerName: res.ownerName,
+        partnerName: res.partnerName,
+        actionLabel: res.actionLabel,
+        householdId: res.householdId,
+      })),
+      homeZones: this.homeZones,
       survivor: {
+        id: s.id,
         name: s.name,
         generation: s.generation,
+        tunicColor: s.tunicColor,
+        householdId: s.householdId,
+        partnerName: s.partnerName,
+        ownerUid: s.ownerUid,
+        ownerName: s.ownerName,
+        friendsCount,
         alive: s.alive,
         causeOfDeath: s.causeOfDeath,
         action: s.action,
@@ -3058,9 +3553,20 @@ export class HearthvaleEngine {
       mapData: this.mapProfile
         ? {
             profile: this.mapProfile,
-            survivorX: this.survivor.x,
-            survivorZ: this.survivor.z,
-            survivorFacing: this.survivor.facing,
+            survivorX: s.x,
+            survivorZ: s.z,
+            survivorFacing: s.facing,
+            survivors: this.survivors.map((res) => ({
+              id: res.id,
+              name: res.name,
+              x: res.x,
+              z: res.z,
+              tunicColor: res.tunicColor,
+              alive: res.alive,
+              selected: res.id === s.id,
+              ownerName: res.ownerName,
+            })),
+            homeZones: this.homeZones,
             structures: this.structures
               .filter((st) => st.kind !== 'gravestone')
               .map((st) => ({
@@ -3075,18 +3581,25 @@ export class HearthvaleEngine {
     });
   }
 
-  private inspectSurvivorQuiet() {
-    const s = this.survivor;
+  private inspectSurvivorQuiet(id?: string) {
+    const s = (id ? this.survivors.find((item) => item.id === id) : null) ?? this.activeSurvivor;
+    const details = [
+      `Foraging Lv.${Math.floor(s.skills.foraging)} · Woodcutting Lv.${Math.floor(s.skills.woodcutting)}`,
+      `Masonry Lv.${Math.floor(s.skills.masonry)} · Architecture Lv.${Math.floor(s.skills.architecture)}`,
+      `Carrying ${s.inventory.wood} Wood · ${s.inventory.stone} Stone · ${s.inventory.food} Food`,
+    ];
+    if (s.partnerName) {
+      details.push(`Partner: ${s.partnerName} (Shared Homestead)`);
+    }
+    if (s.ownerName) {
+      details.push(`Added by ${s.ownerName}`);
+    }
     this.inspected = {
       kind: 'survivor',
       id: s.id,
       title: `${s.name} · Gen ${s.generation}`,
       subtitle: `${s.stageName} · ${s.actionLabel}`,
-      details: [
-        `Foraging Lv.${Math.floor(s.skills.foraging)} · Woodcutting Lv.${Math.floor(s.skills.woodcutting)}`,
-        `Masonry Lv.${Math.floor(s.skills.masonry)} · Architecture Lv.${Math.floor(s.skills.architecture)}`,
-        `Carrying ${s.inventory.wood} Wood · ${s.inventory.stone} Stone · ${s.inventory.food} Food`,
-      ],
+      details,
     };
   }
 
@@ -3138,6 +3651,18 @@ export class HearthvaleEngine {
     this.renderer.domElement.removeEventListener('pointermove', this.boundPointerMove);
     this.renderer.domElement.removeEventListener('pointerup', this.boundPointerUp);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.boundContextLost);
+
+    for (const entry of this.survivorRigs.values()) {
+      this.scene.remove(entry.rig.root);
+      entry.rig.disposeCustom();
+    }
+    this.survivorRigs.clear();
+
+    for (const entry of this.zoneVisuals.values()) {
+      this.scene.remove(entry.group);
+      this.disposeZoneGroup(entry.group);
+    }
+    this.zoneVisuals.clear();
 
     this.controls.dispose();
     this.godVfx.dispose();

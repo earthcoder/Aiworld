@@ -6,6 +6,7 @@ import { PLAYABLE_RADIUS } from '../game/terrainMath';
 interface RealMapMinimapProps {
   mapData: HudMapData;
   onClose: () => void;
+  onSelectSurvivor?: (id: string) => void;
 }
 
 const VIEW_EXTENT = 34; // world units shown from center in each direction
@@ -14,9 +15,14 @@ function toSvgPoints(pts: [number, number][]): string {
   return pts.map(([x, z]) => `${x.toFixed(1)},${z.toFixed(1)}`).join(' ');
 }
 
-export const RealMapMinimap: React.FC<RealMapMinimapProps> = ({ mapData, onClose }) => {
-  const { profile, survivorX, survivorZ, structures } = mapData;
+export const RealMapMinimap: React.FC<RealMapMinimapProps> = ({
+  mapData,
+  onClose,
+  onSelectSurvivor,
+}) => {
+  const { profile, survivorX, survivorZ, survivors, homeZones, structures } = mapData;
   const spanMeters = Math.round(PLAYABLE_RADIUS * 2 * profile.metersPerUnit);
+  const aliveResidents = survivors.filter((res) => res.alive);
 
   return (
     <div className="pointer-events-auto fixed top-4 right-4 z-20 w-[212px] rounded-xl bg-[#131715]/92 border border-[#f3f1ea]/14 p-3 text-[#f3f1ea]">
@@ -117,7 +123,24 @@ export const RealMapMinimap: React.FC<RealMapMinimapProps> = ({ mapData, onClose
             />
           ))}
 
-          {/* Survivor's Built Structures */}
+          {/* Protected Player Home Zones */}
+          {homeZones.map((zone) => (
+            <circle
+              key={zone.id}
+              cx={zone.x}
+              cy={zone.z}
+              r={zone.radius}
+              fill={zone.color}
+              fillOpacity={0.14}
+              stroke={zone.color}
+              strokeWidth={0.6}
+              strokeDasharray="2.0 1.3"
+            >
+              <title>{`${zone.label} (${zone.ownerName})`}</title>
+            </circle>
+          ))}
+
+          {/* Built Structures */}
           {structures.map((st) => (
             <rect
               key={st.id}
@@ -132,15 +155,47 @@ export const RealMapMinimap: React.FC<RealMapMinimapProps> = ({ mapData, onClose
             />
           ))}
 
-          {/* Survivor Live Position */}
-          <circle
-            cx={survivorX}
-            cy={survivorZ}
-            r={1.7}
-            fill="#fff3c4"
-            stroke="#d97706"
-            strokeWidth={0.65}
-          />
+          {/* All Autonomous Residents */}
+          {aliveResidents.length > 0 ? (
+            aliveResidents.map((res) => (
+              <g
+                key={res.id}
+                onClick={() => onSelectSurvivor?.(res.id)}
+                className={onSelectSurvivor ? 'cursor-pointer' : undefined}
+              >
+                <title>
+                  {res.ownerName ? `${res.name} (by ${res.ownerName})` : res.name}
+                </title>
+                {res.selected && (
+                  <circle
+                    cx={res.x}
+                    cy={res.z}
+                    r={2.55}
+                    fill="none"
+                    stroke="#fff3c4"
+                    strokeWidth={0.6}
+                  />
+                )}
+                <circle
+                  cx={res.x}
+                  cy={res.z}
+                  r={res.selected ? 1.65 : 1.35}
+                  fill={res.tunicColor}
+                  stroke={res.selected ? '#fff3c4' : '#141815'}
+                  strokeWidth={0.55}
+                />
+              </g>
+            ))
+          ) : (
+            <circle
+              cx={survivorX}
+              cy={survivorZ}
+              r={1.7}
+              fill="#fff3c4"
+              stroke="#d97706"
+              strokeWidth={0.65}
+            />
+          )}
         </svg>
 
         {/* North indicator */}
@@ -153,11 +208,11 @@ export const RealMapMinimap: React.FC<RealMapMinimapProps> = ({ mapData, onClose
         </div>
       </div>
 
-      {/* Nearby Real Landmarks / Streets */}
+      {/* Nearby Real Landmarks, Residents & Zones */}
       <div className="mt-2 space-y-1 text-[11px]">
         <div className="flex items-center justify-between text-[#b9b6aa] font-mono tabular-nums">
           <span>
-            {profile.roads.length} streets · {profile.parks.length} parks
+            {aliveResidents.length} residents · {homeZones.length} zones
           </span>
           {profile.waters.length > 0 && (
             <span className="text-[#7dd3fc]">{profile.waters.length} water</span>

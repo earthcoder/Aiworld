@@ -1,0 +1,157 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: playerProfiles
+// Document ID: {uid} (matches Firebase Auth UID)
+// Fields:
+//   - uid: string (required, immutable, matches auth.uid)
+//   - displayName: string (required, 1..48 chars)
+//   - survivorName: string (optional, 1..32 chars)
+//   - tunicColor: string (required, hex #RRGGBB)
+//   - createdAt: string (required, immutable ISO timestamp)
+//   - updatedAt: string (required, ISO timestamp)
+//
+// Collection: playerPrivate
+// Document ID: {uid} (matches Firebase Auth UID, owner-only PII)
+// Fields:
+//   - uid: string (required, immutable, matches auth.uid)
+//   - email: string (required, verified email matching auth token)
+//   - updatedAt: string (required, ISO timestamp)
+//
+// Collection: worldZones
+// Document ID: {zoneId} (matches owner's Firebase Auth UID)
+// Fields:
+//   - id: string (required, immutable, matches zoneId)
+//   - ownerUid: string (required, immutable, matches auth.uid)
+//   - ownerName: string (required, 1..48 chars)
+//   - label: string (required, 1..40 chars)
+//   - color: string (required, hex #RRGGBB)
+//   - x: number (required, -32..32)
+//   - z: number (required, -32..32)
+//   - radius: number (required, 6..15)
+//   - createdAt: string (required, immutable ISO timestamp)
+//   - updatedAt: string (required, ISO timestamp)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() &&
+        request.auth.token.email == "Earthcoder@gmail.com" &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function isValidHexColor(c) {
+      return c is string && c.matches('^#[0-9a-fA-F]{6}$');
+    }
+
+    function isValidIsoDate(val) {
+      return val is string && val.size() >= 20 && val.size() <= 40 &&
+        val.matches('^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*Z$');
+    }
+
+    function isValidEmail(email) {
+      return email is string && email.size() >= 5 && email.size() <= 120 &&
+        email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    function hasOnlyAllowedFields(allowed) {
+      return request.resource.data.keys().hasOnly(allowed);
+    }
+
+    function isValidPlayerProfile(uid) {
+      let data = request.resource.data;
+      return hasOnlyAllowedFields(['uid', 'displayName', 'survivorName', 'tunicColor', 'createdAt', 'updatedAt']) &&
+        data.uid == uid &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 48 &&
+        (!('survivorName' in data) || (data.survivorName is string && data.survivorName.size() >= 1 && data.survivorName.size() <= 32)) &&
+        isValidHexColor(data.tunicColor) &&
+        isValidIsoDate(data.createdAt) &&
+        isValidIsoDate(data.updatedAt);
+    }
+
+    function isValidPlayerPrivate(uid) {
+      let data = request.resource.data;
+      return hasOnlyAllowedFields(['uid', 'email', 'updatedAt']) &&
+        data.uid == uid &&
+        isValidEmail(data.email) &&
+        request.auth.token.email != null &&
+        request.auth.token.email_verified == true &&
+        data.email == request.auth.token.email &&
+        isValidIsoDate(data.updatedAt);
+    }
+
+    function isValidWorldZone(zoneId) {
+      let data = request.resource.data;
+      return hasOnlyAllowedFields(['id', 'ownerUid', 'ownerName', 'label', 'color', 'x', 'z', 'radius', 'createdAt', 'updatedAt']) &&
+        data.id == zoneId &&
+        data.ownerUid == zoneId &&
+        data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 48 &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 40 &&
+        isValidHexColor(data.color) &&
+        data.x is number && data.x >= -32 && data.x <= 32 &&
+        data.z is number && data.z >= -32 && data.z <= 32 &&
+        data.radius is number && data.radius >= 6 && data.radius <= 15 &&
+        isValidIsoDate(data.createdAt) &&
+        isValidIsoDate(data.updatedAt);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /playerProfiles/{uid} {
+      allow read: if isAuthenticated() && isValidId(uid);
+      allow create: if isOwner(uid) && isValidId(uid) && isValidPlayerProfile(uid);
+      allow update: if isOwner(uid) && isValidId(uid) && isValidPlayerProfile(uid) &&
+        request.resource.data.uid == resource.data.uid &&
+        request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if (isOwner(uid) || isAdmin()) && isValidId(uid);
+    }
+
+    match /playerPrivate/{uid} {
+      allow read: if (isOwner(uid) || isAdmin()) && isValidId(uid);
+      allow create: if isOwner(uid) && isValidId(uid) && isValidPlayerPrivate(uid);
+      allow update: if isOwner(uid) && isValidId(uid) && isValidPlayerPrivate(uid) &&
+        request.resource.data.uid == resource.data.uid;
+      allow delete: if isOwner(uid) && isValidId(uid);
+    }
+
+    match /worldZones/{zoneId} {
+      allow read: if isAuthenticated() && isValidId(zoneId);
+      allow create: if isOwner(zoneId) && isValidId(zoneId) && isValidWorldZone(zoneId);
+      allow update: if isOwner(zoneId) && isValidId(zoneId) && isValidWorldZone(zoneId) &&
+        resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.ownerUid == resource.data.ownerUid &&
+        request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if (isOwner(zoneId) || isAdmin()) && isValidId(zoneId);
+    }
+
+    // Default deny for any other collection or subcollection
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

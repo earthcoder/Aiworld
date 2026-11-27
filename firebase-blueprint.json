@@ -1,0 +1,124 @@
+{
+  "entities": {
+    "PlayerProfile": {
+      "title": "PlayerProfile",
+      "description": "Public non-PII player directory profile for a Hearthvale resident owner.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the player."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Public display name shown on owned residents and Home Zones."
+        },
+        "survivorName": {
+          "type": "string",
+          "description": "Name of the player's AI resident in Hearthvale."
+        },
+        "tunicColor": {
+          "type": "string",
+          "description": "Hex tunic color chosen for the player's AI resident."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp when profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp when profile was last updated."
+        }
+      },
+      "required": ["uid", "displayName", "tunicColor", "createdAt", "updatedAt"]
+    },
+    "PlayerPrivate": {
+      "title": "PlayerPrivate",
+      "description": "Strictly owner-only private account metadata containing PII such as email.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching document ID."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Gmail address (owner-only)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp of last sign-in sync."
+        }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "WorldZone": {
+      "title": "WorldZone",
+      "description": "Claimed Home Zone territory owned by a signed-in player.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Zone identifier (equals ownerUid for 1-zone-per-player uniqueness)."
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the zone owner."
+        },
+        "ownerName": {
+          "type": "string",
+          "description": "Public display name of the zone owner."
+        },
+        "label": {
+          "type": "string",
+          "description": "Custom territory name."
+        },
+        "color": {
+          "type": "string",
+          "description": "Hex boundary ring color."
+        },
+        "x": {
+          "type": "number",
+          "description": "World X coordinate of zone center."
+        },
+        "z": {
+          "type": "number",
+          "description": "World Z coordinate of zone center."
+        },
+        "radius": {
+          "type": "number",
+          "description": "Protection radius in world units."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp when zone was claimed."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp when zone was last moved or renamed."
+        }
+      },
+      "required": ["id", "ownerUid", "ownerName", "label", "color", "x", "z", "radius", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/playerProfiles/{uid}": {
+      "schema": { "$ref": "#/entities/PlayerProfile" },
+      "description": "Public non-PII player directory entries readable by authenticated players and writable only by the matching owner."
+    },
+    "/playerPrivate/{uid}": {
+      "schema": { "$ref": "#/entities/PlayerPrivate" },
+      "description": "Private PII records (email) readable and writable strictly by the document owner."
+    },
+    "/worldZones/{zoneId}": {
+      "schema": { "$ref": "#/entities/WorldZone" },
+      "description": "Protected Home Zone territories readable by signed-in players and writable only by the owning player (zoneId == auth.uid) or admin."
+    }
+  }
+}

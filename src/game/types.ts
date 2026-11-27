@@ -1,0 +1,526 @@
+export type GamePhase = 'title' | 'playing' | 'paused' | 'fallen';
+
+export type WeatherType = 'clear' | 'rain' | 'icy' | 'snow' | 'storm';
+export type WeatherMode = 'live' | 'auto' | WeatherType;
+
+export type GodTool =
+  | 'observe'
+  | 'tree'
+  | 'berries'
+  | 'rock'
+  | 'crate'
+  | 'smite'
+  | 'meteor';
+
+export type ResourceKind = 'pine' | 'oak' | 'berries' | 'rock' | 'crate';
+
+export type StructureKind =
+  | 'campfire'
+  | 'leanto'
+  | 'cabin'
+  | 'garden'
+  | 'shed'
+  | 'well'
+  | 'cottage'
+  | 'lantern'
+  | 'windmill'
+  | 'watchtower'
+  | 'grandhall'
+  | 'shrine'
+  | 'gravestone';
+
+export type AIActionType =
+  | 'idle'
+  | 'wandering'
+  | 'foraging'
+  | 'eating'
+  | 'chopping'
+  | 'mining'
+  | 'gathering_crate'
+  | 'building'
+  | 'repairing'
+  | 'warming'
+  | 'sleeping'
+  | 'farming'
+  | 'praying'
+  | 'fleeing'
+  | 'grieving'
+  | 'dead';
+
+export interface WorldResource {
+  id: string;
+  kind: ResourceKind;
+  x: number;
+  z: number;
+  rotation: number;
+  scale: number;
+  amount: number;
+  maxAmount: number;
+  regrowTimer: number;
+  growth: number; // 0..1 pop-in growth animation
+  shakeTimer: number;
+  blessedByGod?: boolean;
+}
+
+export interface WorldStructure {
+  id: string;
+  kind: StructureKind;
+  x: number;
+  z: number;
+  rotation: number;
+  hp: number;
+  maxHp: number;
+  buildProgress: number; // 0..1 (1 = complete)
+  woodRequired: number;
+  stoneRequired: number;
+  woodDelivered: number;
+  stoneDelivered: number;
+  cropGrowth: number; // for garden plots 0..1
+  fuel: number; // for campfire 0..100
+  builtAtDay: number;
+  label?: string;
+}
+
+export interface SurvivorNeeds {
+  health: number; // 0..100
+  hunger: number; // 0..100 (100 = full, 0 = starving)
+  warmth: number; // 0..100 (100 = cozy, 0 = freezing)
+  energy: number; // 0..100 (100 = rested, 0 = exhausted)
+  mood: number; // 0..100 (100 = inspired, 0 = despair)
+}
+
+export interface SurvivorInventory {
+  wood: number;
+  stone: number;
+  food: number;
+}
+
+export interface SurvivorSkills {
+  foraging: number;
+  woodcutting: number;
+  masonry: number;
+  architecture: number;
+}
+
+export interface SurvivorState {
+  id: string;
+  name: string;
+  generation: number;
+  x: number;
+  z: number;
+  facing: number;
+  targetX: number;
+  targetZ: number;
+  action: AIActionType;
+  actionLabel: string;
+  thought: string;
+  targetEntityId: string | null;
+  actionTimer: number;
+  decisionCooldown: number;
+  needs: SurvivorNeeds;
+  inventory: SurvivorInventory;
+  skills: SurvivorSkills;
+  ageDays: number;
+  structuresBuilt: number;
+  disastersEndured: number;
+  blessingsReceived: number;
+  stage: number; // 0..5 evolution stage
+  stageName: string;
+  homeId: string | null;
+  alive: boolean;
+  causeOfDeath: string | null;
+  carryVisual: 'none' | 'wood' | 'stone' | 'food';
+  toolVisual: 'none' | 'axe' | 'pickaxe' | 'hammer' | 'torch';
+  workSwingPhase: number;
+  walkCycle: number;
+  hitFlash: number;
+}
+
+export interface ChronicleEntry {
+  id: string;
+  day: number;
+  timeStr: string;
+  text: string;
+  tone: 'neutral' | 'blessing' | 'disaster' | 'milestone' | 'danger';
+}
+
+export interface InspectTarget {
+  kind: 'survivor' | 'structure' | 'resource';
+  id: string;
+  title: string;
+  subtitle: string;
+  details: string[];
+}
+
+export interface ClimateForecastPoint {
+  step: number;
+  label: string;
+  day: number;
+  hourLabel: string;
+  tempC: number;
+  weather: WeatherType;
+  conditionText?: string;
+  severity: number; // 0..100 weather harshness index
+  isCurrent: boolean;
+}
+
+export interface LiveWeatherHourlyEntry {
+  startTime: string;
+  displayHour: number;
+  displayDay: number;
+  tempC: number;
+  weather: WeatherType;
+  conditionText: string;
+  severity: number;
+  isDaytime: boolean;
+  iceThicknessMm: number;
+}
+
+export interface LiveWeatherPayload {
+  lat: number;
+  lng: number;
+  locationName: string;
+  timeZoneId: string;
+  fetchedAt: number;
+  isDaytime: boolean;
+  current: {
+    tempC: number;
+    feelsLikeC: number;
+    weather: WeatherType;
+    conditionText: string;
+    humidity: number;
+    windKph: number;
+    precipProb: number;
+    severity: number;
+  };
+  hourly: LiveWeatherHourlyEntry[];
+}
+
+export interface MapRoadFeature {
+  name?: string;
+  kind: 'major' | 'local' | 'path';
+  points: [number, number][];
+}
+
+export interface MapWaterFeature {
+  name?: string;
+  kind: 'lake' | 'river';
+  points: [number, number][];
+  width?: number;
+}
+
+export interface MapParkFeature {
+  name?: string;
+  kind: 'forest' | 'park';
+  points: [number, number][];
+}
+
+export interface MapBuildingFeature {
+  name?: string;
+  points: [number, number][];
+  height: number;
+}
+
+export interface RealMapProfile {
+  lat: number;
+  lng: number;
+  locationName: string;
+  fetchedAt: number;
+  metersPerUnit: number;
+  radiusMeters: number;
+  elevationGridSize: number;
+  elevationExtent: number; // half-width in world units covered by the elevation grid
+  elevationValues: number[]; // flattened gridSize * gridSize relative world-unit offsets
+  roads: MapRoadFeature[];
+  waters: MapWaterFeature[];
+  parks: MapParkFeature[];
+  buildings: MapBuildingFeature[];
+  landmarks: string[];
+  attribution: string;
+}
+
+export interface HudMapData {
+  profile: RealMapProfile;
+  survivorX: number;
+  survivorZ: number;
+  survivorFacing: number;
+  structures: { id: string; x: number; z: number; kind: StructureKind; complete: boolean }[];
+}
+
+export interface HudSnapshot {
+  phase: GamePhase;
+  day: number;
+  timeOfDay: number; // 0..1 (0.25 = 06:00, 0.5 = 12:00, 0.75 = 18:00)
+  timeString: string;
+  dayPhaseLabel: string;
+  temperatureC: number;
+  feelsLikeC: number;
+  conditionText: string;
+  weather: WeatherType;
+  weatherMode: WeatherMode;
+  snowCover: number;
+  iceCover: number;
+  speed: number; // 0 = Pause, 1 = Live 1:1 Real-Time, 60 = 1m/hr, 600 = 10m/s
+  realTimeSynced: boolean;
+  locationName: string;
+  timeZoneId: string;
+  locationStatus: 'detecting' | 'live' | 'fallback';
+  locationLocked: boolean;
+  activeBuildStatus: string | null;
+  activeTool: GodTool;
+  followSurvivor: boolean;
+  muted: boolean;
+  survivor: {
+    name: string;
+    generation: number;
+    alive: boolean;
+    causeOfDeath: string | null;
+    action: AIActionType;
+    actionLabel: string;
+    thought: string;
+    stage: number;
+    stageName: string;
+    ageDays: number;
+    structuresBuilt: number;
+    disastersEndured: number;
+    blessingsReceived: number;
+    needs: SurvivorNeeds;
+    inventory: SurvivorInventory;
+    skills: SurvivorSkills;
+  };
+  settlement: {
+    completedStructures: number;
+    treeCount: number;
+    berryCount: number;
+    rockCount: number;
+  };
+  chronicle: ChronicleEntry[];
+  inspected: InspectTarget | null;
+  climateForecast: ClimateForecastPoint[];
+  climateAdvisory: string;
+  mapData: HudMapData | null;
+}
+
+export interface StructureBlueprint {
+  kind: StructureKind;
+  name: string;
+  wood: number;
+  stone: number;
+  maxHp: number;
+  radius: number;
+  minStage: number;
+  maxCount: number;
+  shelterBonus: number;
+  /** Authentic real-time construction duration in seconds (at 1x Live real-time). */
+  buildDurationSec: number;
+}
+
+export const STRUCTURE_BLUEPRINTS: Record<StructureKind, StructureBlueprint> = {
+  campfire: {
+    kind: 'campfire',
+    name: 'Campfire',
+    wood: 4,
+    stone: 3,
+    maxHp: 60,
+    radius: 1.4,
+    minStage: 0,
+    maxCount: 2,
+    shelterBonus: 0,
+    buildDurationSec: 1080, // ~18 minutes
+  },
+  leanto: {
+    kind: 'leanto',
+    name: 'Timber Lean-To',
+    wood: 8,
+    stone: 2,
+    maxHp: 90,
+    radius: 2.1,
+    minStage: 0,
+    maxCount: 1,
+    shelterBonus: 35,
+    buildDurationSec: 7200, // ~2.0 hours
+  },
+  garden: {
+    kind: 'garden',
+    name: 'Berry Garden',
+    wood: 5,
+    stone: 2,
+    maxHp: 70,
+    radius: 2.2,
+    minStage: 1,
+    maxCount: 3,
+    shelterBonus: 0,
+    buildDurationSec: 4500, // ~1.25 hours
+  },
+  cabin: {
+    kind: 'cabin',
+    name: 'Timber Cabin',
+    wood: 14,
+    stone: 6,
+    maxHp: 180,
+    radius: 2.8,
+    minStage: 1,
+    maxCount: 2,
+    shelterBonus: 72,
+    buildDurationSec: 19800, // ~5.5 hours
+  },
+  shed: {
+    kind: 'shed',
+    name: 'Supply Shed',
+    wood: 10,
+    stone: 4,
+    maxHp: 130,
+    radius: 2.2,
+    minStage: 2,
+    maxCount: 2,
+    shelterBonus: 0,
+    buildDurationSec: 10800, // ~3.0 hours
+  },
+  well: {
+    kind: 'well',
+    name: 'Stone Well',
+    wood: 6,
+    stone: 10,
+    maxHp: 160,
+    radius: 1.8,
+    minStage: 2,
+    maxCount: 1,
+    shelterBonus: 0,
+    buildDurationSec: 14400, // ~4.0 hours
+  },
+  lantern: {
+    kind: 'lantern',
+    name: 'Lantern Post',
+    wood: 3,
+    stone: 2,
+    maxHp: 55,
+    radius: 0.9,
+    minStage: 2,
+    maxCount: 5,
+    shelterBonus: 0,
+    buildDurationSec: 1500, // ~25 minutes
+  },
+  cottage: {
+    kind: 'cottage',
+    name: 'Stone Cottage',
+    wood: 14,
+    stone: 14,
+    maxHp: 260,
+    radius: 3.0,
+    minStage: 3,
+    maxCount: 2,
+    shelterBonus: 90,
+    buildDurationSec: 32400, // ~9.0 hours
+  },
+  windmill: {
+    kind: 'windmill',
+    name: 'Timber Windmill',
+    wood: 18,
+    stone: 12,
+    maxHp: 240,
+    radius: 2.8,
+    minStage: 3,
+    maxCount: 1,
+    shelterBonus: 0,
+    buildDurationSec: 43200, // ~12.0 hours
+  },
+  watchtower: {
+    kind: 'watchtower',
+    name: 'Watchtower',
+    wood: 16,
+    stone: 12,
+    maxHp: 250,
+    radius: 2.4,
+    minStage: 4,
+    maxCount: 2,
+    shelterBonus: 25,
+    buildDurationSec: 36000, // ~10.0 hours
+  },
+  grandhall: {
+    kind: 'grandhall',
+    name: 'Hearth Hall',
+    wood: 24,
+    stone: 22,
+    maxHp: 380,
+    radius: 3.6,
+    minStage: 4,
+    maxCount: 1,
+    shelterBonus: 100,
+    buildDurationSec: 64800, // ~18.0 hours
+  },
+  shrine: {
+    kind: 'shrine',
+    name: 'Shrine of the Sky',
+    wood: 10,
+    stone: 18,
+    maxHp: 300,
+    radius: 2.3,
+    minStage: 4,
+    maxCount: 1,
+    shelterBonus: 0,
+    buildDurationSec: 50400, // ~14.0 hours
+  },
+  gravestone: {
+    kind: 'gravestone',
+    name: 'Memorial Stone',
+    wood: 0,
+    stone: 0,
+    maxHp: 500,
+    radius: 1.0,
+    minStage: 0,
+    maxCount: 10,
+    shelterBonus: 0,
+    buildDurationSec: 0,
+  },
+};
+
+export function formatDurationCompact(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s}s`;
+  const mins = Math.floor(s / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remM = mins % 60;
+  return remM > 0 ? `${hrs}h ${remM}m` : `${hrs}h`;
+}
+
+export type ServerFxEvent =
+  | { type: 'spawn'; kind: ResourceKind; x: number; z: number; blessed: boolean }
+  | { type: 'smite'; x: number; z: number; hitStructure?: { x: number; z: number } | null; hitResource?: { x: number; z: number; kind: ResourceKind } | null }
+  | { type: 'meteor_launch'; x: number; z: number }
+  | { type: 'meteor_impact'; x: number; z: number; destroyedStructures: { x: number; z: number }[] }
+  | { type: 'harvest'; x: number; z: number; kind: ResourceKind; depleted: boolean }
+  | { type: 'structure_completed'; x: number; z: number; kind: StructureKind }
+  | { type: 'sound'; kind: 'chop' | 'mine' | 'build' | 'complete' | 'bless' }
+  | { type: 'natural_lightning'; x: number; z: number };
+
+export interface ServerWorldState {
+  serverTimeMs: number;
+  startedAtMs: number;
+  day: number;
+  timeOfDay: number;
+  realTimeSynced: boolean;
+  speed: number;
+  weather: WeatherType;
+  weatherMode: WeatherMode;
+  weatherTimer: number;
+  weatherQueue: { weather: WeatherType; durationSec: number }[];
+  snowCover: number;
+  iceCover: number;
+  wetness: number;
+  locationName: string;
+  timeZoneId: string;
+  locationStatus: 'detecting' | 'live' | 'fallback';
+  locationLocked: boolean;
+  coordsSource: 'manual' | 'gps' | 'auto';
+  savedCoords: { lat: number; lng: number } | null;
+  liveWeather: LiveWeatherPayload | null;
+  mapProfile?: RealMapProfile | null;
+  survivor: SurvivorState;
+  resources: WorldResource[];
+  structures: WorldStructure[];
+  chronicle: ChronicleEntry[];
+  connectedObservers: number;
+  revision: number;
+}
+

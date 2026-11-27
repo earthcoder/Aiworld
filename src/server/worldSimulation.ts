@@ -1,0 +1,1287 @@
+import fs from 'fs';
+import path from 'path';
+import { createInitialSurvivor, stepSurvivorAI } from '../game/ai';
+import {
+  findNearestWalkableSpot,
+  getParkInfluenceAt,
+  getRoadInfluenceAt,
+  isWalkable,
+  PLAYABLE_RADIUS,
+  setActiveMapProfile,
+} from '../game/terrainMath';
+import {
+  formatDurationCompact,
+  STRUCTURE_BLUEPRINTS,
+  type ChronicleEntry,
+  type GodTool,
+  type LiveWeatherPayload,
+  type RealMapProfile,
+  type ResourceKind,
+  type ServerFxEvent,
+  type ServerWorldState,
+  type SurvivorState,
+  type WeatherMode,
+  type WeatherType,
+  type WorldResource,
+  type WorldStructure,
+} from '../game/types';
+
+const SECONDS_PER_DAY = 86400;
+const TICK_INTERVAL_MS = 250; // 4 Hz server simulation & broadcast tick
+const SAVE_INTERVAL_MS = 15_000;
+const WEATHER_REFRESH_MS = 10 * 60 * 1000;
+const ALLOWED_SPEEDS = new Set([0, 1, 60, 600]);
+const ALLOWED_WEATHER_MODES = new Set<WeatherMode>([
+  'live',
+  'auto',
+  'clear',
+  'rain',
+  'icy',
+  'snow',
+  'storm',
+]);
+
+interface PersistedServerWorld {
+  version: number;
+  savedAtMs: number;
+  startedAtMs: number;
+  day: number;
+  timeOfDay: number;
+  realTimeSynced: boolean;
+  speed: number;
+  weather: WeatherType;
+  weatherMode: WeatherMode;
+  weatherTimer: number;
+  weatherQueue: { weather: WeatherType; durationSec: number }[];
+  snowCover: number;
+  iceCover: number;
+  wetness: number;
+  idCounter: number;
+  locationName: string;
+  timeZoneId: string;
+  locationLocked?: boolean;
+  coordsSource: 'manual' | 'gps' | 'auto';
+  savedCoords: { lat: number; lng: number } | null;
+  mapProfile?: RealMapProfile | null;
+  survivor: SurvivorState;
+  resources: WorldResource[];
+  structures: WorldStructure[];
+  chronicle: ChronicleEntry[];
+}
+
+export type WeatherFetcherFn = (
+  lat: number,
+  lng: number
+) => Promise<LiveWeatherPayload | null>;
+
+export type MapProfileFetcherFn = (
+  lat: number,
+  lng: number,
+  locationName: string
+) => Promise<RealMapProfile | null>;
+
+function getLocalTimeOfDayInZone(timeZoneId: string): number {
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: timeZoneId,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(new Date());
+    const h = Number(parts.find((p) => p.type === 'hour')?.value ?? 12);
+    const m = Number(parts.find((p) => p.type === 'minute')?.value ?? 0);
+    const s = Number(parts.find((p) => p.type === 'second')?.value ?? 0);
+    return (h * 3600 + m * 60 + s) / SECONDS_PER_DAY;
+  } catch {
+    const d = new Date();
+    return (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / SECONDS_PER_DAY;
+  }
+}
+
+export class ServerWorldSimulation {
+  private readonly saveFilePath: string;
+  private readonly fetchWeather: WeatherFetcherFn;
+  private readonly fetchMapProfile: MapProfileFetcherFn;
+  private readonly onTickBroadcast: (state: ServerWorldState) => void;
+  private readonly onFxBroadcast: (fx: ServerFxEvent) => void;
+  private readonly onMapBroadcast: (mapProfile: RealMapProfile | null) => void;
+
+  private startedAtMs = Date.now();
+  private day = 1;
+  private timeZoneId = 'UTC';
+  private timeOfDay = 0.5;
+  private realTimeSynced = true;
+  private speed = 1;
+
+  private weather: WeatherType = 'clear';
+  private weatherMode: WeatherMode = 'live';
+  private weatherTimer = 14400;
+  private weatherQueue: { weather: WeatherType; durationSec: number }[] = [];
+  private snowCover = 0;
+  private iceCover = 0;
+  private wetness = 0;
+
+  private locationName = 'Detecting location…';
+  private locationStatus: 'detecting' | 'live' | 'fallback' = 'detecting';
+  private locationLocked = false;
+  private coordsSource: 'manual' | 'gps' | 'auto' = 'auto';
+  private savedCoords: { lat: number; lng: number } | null = null;
+  private liveWeather: LiveWeatherPayload | null = null;
+  private mapProfile: RealMapProfile | null = null;
+  private mapFetchSeq = 0;
+
+  private idCounter = 1;
+  private revision = 1;
+  private connectedObservers = 0;
+  private survivor: SurvivorState = createInitialSurvivor(1);
+  private resources: WorldResource[] = [];
+  private structures: WorldStructure[] = [];
+  private chronicle: ChronicleEntry[] = [];
+
+  private tickHandle: NodeJS.Timeout | null = null;
+  private weatherHandle: NodeJS.Timeout | null = null;
+  private lastTickMs = Date.now();
+  private lastSaveMs = Date.now();
+  private dirty = false;
+  private pendingTimeouts = new Set<NodeJS.Timeout>();
+
+  constructor(opts: {
+    dataDir: string;
+    fetchWeather: WeatherFetcherFn;
+    fetchMapProfile: MapProfileFetcherFn;
+    onTickBroadcast: (state: ServerWorldState) => void;
+    onFxBroadcast: (fx: ServerFxEvent) => void;
+    onMapBroadcast: (mapProfile: RealMapProfile | null) => void;
+  }) {
+    const resolvedDir = path.resolve(opts.dataDir);
+    fs.mkdirSync(resolvedDir, { recursive: true });
+    this.saveFilePath = path.join(resolvedDir, 'hearthvale-world.json');
+    this.fetchWeather = opts.fetchWeather;
+    this.fetchMapProfile = opts.fetchMapProfile;
+    this.onTickBroadcast = opts.onTickBroadcast;
+    this.onFxBroadcast = opts.onFxBroadcast;
+    this.onMapBroadcast = opts.onMapBroadcast;
+
+    if (!this.loadFromDisk()) {
+      this.seedInitialWorld(false);
+      this.saveToDisk();
+    }
+
+    // If we already have saved coordinates from a previous run, immediately refresh live weather & real map
+    if (this.savedCoords) {
+      void this.refreshWeatherFromCoords(this.savedCoords.lat, this.savedCoords.lng, true);
+      const mapEmpty =
+        !this.mapProfile ||
+        (this.mapProfile.roads.length === 0 &&
+          this.mapProfile.waters.length === 0 &&
+          this.mapProfile.parks.length === 0);
+      if (
+        mapEmpty ||
+        Math.hypot(this.mapProfile!.lat - this.savedCoords.lat, this.mapProfile!.lng - this.savedCoords.lng) > 0.004
+      ) {
+        void this.refreshMapProfileFromCoords(
+          this.savedCoords.lat,
+          this.savedCoords.lng,
+          this.locationName,
+          true
+        );
+      }
+    }
+  }
+
+  public start() {
+    if (this.tickHandle) return;
+    this.lastTickMs = Date.now();
+    this.tickHandle = setInterval(() => this.tick(), TICK_INTERVAL_MS);
+    this.weatherHandle = setInterval(() => {
+      if (this.weatherMode === 'live' && this.savedCoords) {
+        void this.refreshWeatherFromCoords(this.savedCoords.lat, this.savedCoords.lng, true);
+      }
+    }, WEATHER_REFRESH_MS);
+  }
+
+  public stop() {
+    if (this.tickHandle) {
+      clearInterval(this.tickHandle);
+      this.tickHandle = null;
+    }
+    if (this.weatherHandle) {
+      clearInterval(this.weatherHandle);
+      this.weatherHandle = null;
+    }
+    for (const t of this.pendingTimeouts) {
+      clearTimeout(t);
+    }
+    this.pendingTimeouts.clear();
+    this.saveToDisk();
+  }
+
+  public setConnectedObservers(count: number) {
+    this.connectedObservers = Math.max(0, count);
+  }
+
+  public getHealthSummary() {
+    return {
+      status: 'ok',
+      day: this.day,
+      locationName: this.locationName,
+      weather: this.weather,
+      temperatureC: this.computeCurrentTemperatureC(),
+      survivorName: this.survivor.name,
+      survivorAlive: this.survivor.alive,
+      structuresBuilt: this.survivor.structuresBuilt,
+      connectedObservers: this.connectedObservers,
+      uptimeSec: Math.round((Date.now() - this.startedAtMs) / 1000),
+    };
+  }
+
+  public hasLockedLocation(): boolean {
+    return (
+      this.locationLocked ||
+      (this.savedCoords !== null && (this.coordsSource === 'manual' || this.coordsSource === 'gps'))
+    );
+  }
+
+  public isLocationLocked(): boolean {
+    return this.locationLocked;
+  }
+
+  public setLocationLocked(locked: boolean) {
+    // Only allow locking once coordinates exist
+    if (locked && !this.savedCoords) return;
+    this.locationLocked = locked;
+    if (locked && this.coordsSource === 'auto') {
+      this.coordsSource = 'manual';
+    }
+    this.addChronicle(
+      locked
+        ? `Home location locked to ${this.locationName} (stays pinned from any device).`
+        : `Home location unlocked—you can now relocate Hearthvale.`,
+      'neutral'
+    );
+    this.revision++;
+    this.saveToDisk();
+    this.broadcastState();
+  }
+
+  public getSnapshot(includeMap = true): ServerWorldState {
+    const base: ServerWorldState = {
+      serverTimeMs: Date.now(),
+      startedAtMs: this.startedAtMs,
+      day: this.day,
+      timeOfDay: this.timeOfDay,
+      realTimeSynced: this.realTimeSynced,
+      speed: this.speed,
+      weather: this.weather,
+      weatherMode: this.weatherMode,
+      weatherTimer: this.weatherTimer,
+      weatherQueue: this.weatherQueue,
+      snowCover: this.snowCover,
+      iceCover: this.iceCover,
+      wetness: this.wetness,
+      locationName: this.locationName,
+      timeZoneId: this.timeZoneId,
+      locationStatus: this.locationStatus,
+      locationLocked: this.locationLocked,
+      coordsSource: this.coordsSource,
+      savedCoords: this.savedCoords,
+      liveWeather: this.liveWeather,
+      survivor: this.survivor,
+      resources: this.resources,
+      structures: this.structures,
+      chronicle: this.chronicle,
+      connectedObservers: this.connectedObservers,
+      revision: this.revision,
+    };
+    if (includeMap) {
+      base.mapProfile = this.mapProfile;
+    }
+    return base;
+  }
+
+  // =========================================================================
+  // WEATHER & LOCATION SYNC (RUNS 24/7 EVEN WITH ZERO BROWSERS OPEN)
+  // =========================================================================
+
+  public async setLocationCoords(
+    lat: number,
+    lng: number,
+    source: 'manual' | 'gps' | 'auto',
+    switchToLive = true,
+    lockAfterSet = false
+  ): Promise<boolean> {
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
+    if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return false;
+
+    // Never allow any remote visit or auto-detection to move a locked home location
+    if (this.locationLocked && !lockAfterSet) {
+      return false;
+    }
+
+    // Do not let an automatic visitor estimate overwrite a user's manually chosen city/GPS
+    if (source === 'auto' && this.hasLockedLocation()) {
+      return false;
+    }
+
+    this.savedCoords = { lat, lng };
+    this.coordsSource = source;
+    if (lockAfterSet) {
+      this.locationLocked = true;
+    }
+    if (switchToLive) {
+      this.weatherMode = 'live';
+      this.realTimeSynced = true;
+      this.speed = 1;
+    }
+    const ok = await this.refreshWeatherFromCoords(lat, lng, false);
+    this.saveToDisk();
+    this.broadcastState();
+    // Sculpt the 3D valley from the real-world OpenStreetMap + elevation around these coordinates
+    void this.refreshMapProfileFromCoords(lat, lng, this.locationName, false);
+    return ok;
+  }
+
+  public async refreshMapProfileFromCoords(
+    lat: number,
+    lng: number,
+    locationName: string,
+    silent: boolean
+  ): Promise<boolean> {
+    const seq = ++this.mapFetchSeq;
+    try {
+      const profile = await this.fetchMapProfile(lat, lng, locationName);
+      if (!profile || seq !== this.mapFetchSeq) return false;
+
+      this.mapProfile = {
+        ...profile,
+        locationName: this.locationName !== 'Detecting location…' ? this.locationName : profile.locationName,
+      };
+      setActiveMapProfile(this.mapProfile);
+
+      // Keep survivor, structures, and resources safely on dry land if a real river/lake sits under them
+      this.relocateEntitiesOutOfWater();
+
+      if (!silent) {
+        const parts: string[] = [];
+        if (profile.roads.length > 0) parts.push(`${profile.roads.length} streets`);
+        if (profile.waters.length > 0) parts.push(`${profile.waters.length} waterways`);
+        if (profile.parks.length > 0) parts.push(`${profile.parks.length} parks`);
+        const landmarkHint =
+          profile.landmarks.length > 0 ? ` near ${profile.landmarks.slice(0, 2).join(' & ')}` : '';
+        this.addChronicle(
+          parts.length > 0
+            ? `Valley sculpted from the real map of ${this.mapProfile.locationName} (${parts.join(', ')}${landmarkHint}).`
+            : `Valley terrain sculpted from real elevation data for ${this.mapProfile.locationName}.`,
+          'milestone'
+        );
+      }
+
+      this.revision++;
+      this.saveToDisk();
+      this.onMapBroadcast(this.mapProfile);
+      this.broadcastState();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private relocateEntitiesOutOfWater() {
+    if (!isWalkable(this.survivor.x, this.survivor.z)) {
+      const safe = findNearestWalkableSpot(this.survivor.x, this.survivor.z, 16);
+      this.survivor.x = safe.x;
+      this.survivor.z = safe.z;
+      this.survivor.targetX = safe.x;
+      this.survivor.targetZ = safe.z;
+    }
+    for (const st of this.structures) {
+      if (!isWalkable(st.x, st.z)) {
+        const safe = findNearestWalkableSpot(st.x, st.z, 14);
+        st.x = safe.x;
+        st.z = safe.z;
+      }
+    }
+    for (const r of this.resources) {
+      if (!isWalkable(r.x, r.z)) {
+        const safe = findNearestWalkableSpot(r.x, r.z, 12);
+        r.x = safe.x;
+        r.z = safe.z;
+      }
+    }
+  }
+
+  public async refreshWeatherFromCoords(lat: number, lng: number, silent: boolean): Promise<boolean> {
+    try {
+      const data = await this.fetchWeather(lat, lng);
+      if (!data) {
+        this.locationStatus = this.liveWeather ? 'live' : 'fallback';
+        return false;
+      }
+
+      this.liveWeather = data;
+      this.savedCoords = { lat: data.lat, lng: data.lng };
+      this.locationName = data.locationName || 'Local Area';
+      this.timeZoneId = data.timeZoneId || this.timeZoneId || 'UTC';
+      this.locationStatus = 'live';
+
+      if (this.weatherMode === 'live') {
+        const prevWeather = this.weather;
+        this.weather = data.current.weather;
+        if (this.realTimeSynced) {
+          this.timeOfDay = getLocalTimeOfDayInZone(this.timeZoneId);
+        }
+        if (!silent) {
+          if (this.weather === 'snow') this.snowCover = Math.max(this.snowCover, 0.72);
+          if (this.weather === 'icy') this.iceCover = Math.max(this.iceCover, 0.8);
+          if (this.weather === 'rain' || this.weather === 'storm') {
+            this.wetness = Math.max(this.wetness, 0.75);
+          }
+        }
+        if (!silent || prevWeather !== this.weather) {
+          this.addChronicle(
+            `Synced with ${this.locationName}: ${data.current.tempC}°C · ${data.current.conditionText}.`,
+            this.weather === 'storm' || this.weather === 'icy' || this.weather === 'snow'
+              ? 'disaster'
+              : 'blessing'
+          );
+        }
+      }
+      this.revision++;
+      this.dirty = true;
+      return true;
+    } catch {
+      this.locationStatus = this.liveWeather ? 'live' : 'fallback';
+      return false;
+    }
+  }
+
+  // =========================================================================
+  // VALIDATED PLAYER MUTATIONS (SERVER-AUTHORITATIVE)
+  // =========================================================================
+
+  public setSpeed(speed: number) {
+    if (!ALLOWED_SPEEDS.has(speed)) return;
+    this.speed = speed;
+    this.realTimeSynced = speed === 1;
+    if (this.realTimeSynced) {
+      this.timeOfDay = getLocalTimeOfDayInZone(this.timeZoneId);
+    }
+    this.revision++;
+    this.saveToDisk();
+    this.broadcastState();
+  }
+
+  public setWeatherMode(mode: WeatherMode) {
+    if (!ALLOWED_WEATHER_MODES.has(mode)) return;
+    this.weatherMode = mode;
+    if (mode === 'live') {
+      if (this.liveWeather) {
+        this.weather = this.liveWeather.current.weather;
+        this.addChronicle(
+          `Returned to live weather in ${this.locationName} (${this.liveWeather.current.tempC}°C · ${this.liveWeather.current.conditionText}).`,
+          'neutral'
+        );
+      } else if (this.savedCoords) {
+        void this.refreshWeatherFromCoords(this.savedCoords.lat, this.savedCoords.lng, false);
+      }
+    } else if (mode === 'auto') {
+      this.ensureForecastQueue();
+      this.addChronicle('Simulated weather cycles resumed over Hearthvale.', 'neutral');
+    } else {
+      this.weather = mode;
+      const labels: Record<WeatherType, string> = {
+        clear: 'The clouds parted at a divine whim.',
+        rain: 'A steady rain began to fall over Hearthvale.',
+        icy: 'A freezing icy glaze swept across the valley and pond!',
+        snow: 'Winter snow began blanketing the valley.',
+        storm: 'Dark thunderheads gathered across the sky!',
+      };
+      this.addChronicle(
+        labels[mode],
+        mode === 'storm' || mode === 'snow' || mode === 'icy' ? 'disaster' : 'blessing'
+      );
+    }
+    this.revision++;
+    this.saveToDisk();
+    this.broadcastState();
+  }
+
+  public reincarnateSurvivor() {
+    if (this.survivor.alive) return;
+    const nextGen = this.survivor.generation + 1;
+    this.survivor = createInitialSurvivor(nextGen);
+    this.survivor.x = 1.2;
+    this.survivor.z = 1.6;
+    this.speed = 1;
+    this.realTimeSynced = true;
+    this.addChronicle(
+      `${this.survivor.name} (Generation ${nextGen}) wandered into the valley to carry on the legacy.`,
+      'milestone'
+    );
+    this.onFxBroadcast({ type: 'sound', kind: 'bless' });
+    this.revision++;
+    this.saveToDisk();
+    this.broadcastState();
+  }
+
+  public resetWorld() {
+    this.seedInitialWorld(true);
+    this.revision++;
+    this.saveToDisk();
+    this.broadcastState();
+  }
+
+  public applyGodPower(tool: GodTool, rawX: number, rawZ: number) {
+    if (!Number.isFinite(rawX) || !Number.isFinite(rawZ)) return;
+    const dist = Math.hypot(rawX, rawZ);
+    if (dist > PLAYABLE_RADIUS + 3) return;
+    const x = Math.round(rawX * 100) / 100;
+    const z = Math.round(rawZ * 100) / 100;
+
+    if (tool === 'tree') {
+      if (!isWalkable(x, z) || this.resources.length >= 160) return;
+      const kind: ResourceKind = Math.random() > 0.45 ? 'pine' : 'oak';
+      this.spawnResource(kind, x, z, true, false);
+      this.survivor.blessingsReceived++;
+      if (Math.hypot(this.survivor.x - x, this.survivor.z - z) < 15 && this.survivor.alive) {
+        this.survivor.thought = 'A towering tree sprouted right before my eyes!';
+        this.survivor.needs.mood = Math.min(100, this.survivor.needs.mood + 6);
+      }
+      this.addChronicle(`A lush ${kind === 'pine' ? 'pine' : 'oak'} tree sprouted in the meadow.`, 'blessing');
+      this.onFxBroadcast({ type: 'spawn', kind, x, z, blessed: true });
+      this.commitAction();
+      return;
+    }
+
+    if (tool === 'berries') {
+      if (!isWalkable(x, z) || this.resources.length >= 160) return;
+      this.spawnResource('berries', x, z, true, false);
+      this.survivor.blessingsReceived++;
+      if (this.survivor.alive) {
+        this.survivor.thought = 'Fresh berry bushes bloomed nearby! I will not starve.';
+        this.survivor.needs.mood = Math.min(100, this.survivor.needs.mood + 9);
+      }
+      this.addChronicle('A wild berry bush blossomed in the valley.', 'blessing');
+      this.onFxBroadcast({ type: 'spawn', kind: 'berries', x, z, blessed: true });
+      this.commitAction();
+      return;
+    }
+
+    if (tool === 'rock') {
+      if (!isWalkable(x, z) || this.resources.length >= 160) return;
+      this.spawnResource('rock', x, z, true, false);
+      this.addChronicle('A mossy stone outcrop emerged from the earth.', 'blessing');
+      this.onFxBroadcast({ type: 'spawn', kind: 'rock', x, z, blessed: true });
+      this.commitAction();
+      return;
+    }
+
+    if (tool === 'crate') {
+      if (!isWalkable(x, z) || this.resources.length >= 160) return;
+      this.spawnResource('crate', x, z, true, false);
+      if (this.survivor.alive) {
+        this.survivor.thought = 'A supply crate fell from the heavens! I should open it.';
+        this.survivor.decisionCooldown = 0;
+      }
+      this.addChronicle('A blessed supply crate descended into the clearing.', 'blessing');
+      this.onFxBroadcast({ type: 'spawn', kind: 'crate', x, z, blessed: true });
+      this.commitAction();
+      return;
+    }
+
+    if (tool === 'smite') {
+      this.executeSmite(x, z);
+      return;
+    }
+
+    if (tool === 'meteor') {
+      this.launchMeteor(x, z);
+    }
+  }
+
+  private commitAction() {
+    this.revision++;
+    this.saveToDisk();
+    this.broadcastState();
+  }
+
+  private executeSmite(x: number, z: number) {
+    let hitStructure: WorldStructure | null = null;
+    let bestSDist = 3.6;
+    for (const st of this.structures) {
+      if (st.kind === 'gravestone') continue;
+      const d = Math.hypot(st.x - x, st.z - z);
+      const hitRadius = STRUCTURE_BLUEPRINTS[st.kind].radius + 1.3;
+      if (d < hitRadius && d < bestSDist) {
+        bestSDist = d;
+        hitStructure = st;
+      }
+    }
+
+    if (hitStructure) {
+      const hitCoords = { x: hitStructure.x, z: hitStructure.z };
+      this.destroyStructure(hitStructure, 'struck down by divine lightning');
+      this.onFxBroadcast({ type: 'smite', x, z, hitStructure: hitCoords, hitResource: null });
+      this.commitAction();
+      return;
+    }
+
+    let hitRes: WorldResource | null = null;
+    let bestRDist = 2.6;
+    for (const r of this.resources) {
+      const d = Math.hypot(r.x - x, r.z - z);
+      if (d < bestRDist) {
+        bestRDist = d;
+        hitRes = r;
+      }
+    }
+
+    let hitResourceFx: { x: number; z: number; kind: ResourceKind } | null = null;
+    if (hitRes) {
+      hitResourceFx = { x: hitRes.x, z: hitRes.z, kind: hitRes.kind };
+      this.removeResource(hitRes);
+      this.addChronicle(`Divine lightning shattered a ${hitRes.kind} in the meadow.`, 'disaster');
+    }
+
+    this.applyDisasterShockToSurvivor(x, z, 5.2, 26);
+    this.onFxBroadcast({ type: 'smite', x, z, hitStructure: null, hitResource: hitResourceFx });
+    this.commitAction();
+  }
+
+  private launchMeteor(tx: number, tz: number) {
+    this.addChronicle('A blazing meteor streaked out of the heavens!', 'disaster');
+    this.onFxBroadcast({ type: 'meteor_launch', x: tx, z: tz });
+    this.revision++;
+    this.broadcastState();
+
+    // Detonate after matching visual flight duration (720ms)
+    const timer = setTimeout(() => {
+      this.pendingTimeouts.delete(timer);
+      this.detonateMeteor(tx, tz);
+    }, 720);
+    this.pendingTimeouts.add(timer);
+  }
+
+  private detonateMeteor(x: number, z: number) {
+    const blastRadius = 5.2;
+    const doomedStructures = this.structures.filter(
+      (s) =>
+        s.kind !== 'gravestone' &&
+        Math.hypot(s.x - x, s.z - z) < blastRadius + STRUCTURE_BLUEPRINTS[s.kind].radius * 0.6
+    );
+    const destroyedStructures = doomedStructures.map((st) => ({ x: st.x, z: st.z }));
+    for (const st of doomedStructures) {
+      this.destroyStructure(st, 'obliterated by a falling meteor');
+    }
+
+    const doomedResources = this.resources.filter((r) => Math.hypot(r.x - x, r.z - z) < blastRadius);
+    for (const r of doomedResources) {
+      this.removeResource(r);
+    }
+
+    if (isWalkable(x, z)) {
+      this.spawnResource('rock', x, z, false, false);
+    }
+
+    this.applyDisasterShockToSurvivor(x, z, 7.8, 38);
+    this.onFxBroadcast({ type: 'meteor_impact', x, z, destroyedStructures });
+    this.commitAction();
+  }
+
+  private destroyStructure(st: WorldStructure, reason: string) {
+    const idx = this.structures.findIndex((s) => s.id === st.id);
+    if (idx >= 0) this.structures.splice(idx, 1);
+
+    const bpName = STRUCTURE_BLUEPRINTS[st.kind].name;
+    this.addChronicle(`The ${bpName} was ${reason}!`, 'disaster');
+
+    if (this.survivor.alive) {
+      this.survivor.disastersEndured++;
+      this.survivor.needs.mood = Math.max(5, this.survivor.needs.mood - 24);
+      this.survivor.action = 'grieving';
+      this.survivor.actionLabel = `Surveying ruined ${bpName}`;
+      this.survivor.thought = `My ${bpName} is gone! Hours of work shattered... I will have to rebuild.`;
+      this.survivor.targetX = st.x + 1.8;
+      this.survivor.targetZ = st.z + 1.8;
+      this.survivor.targetEntityId = null;
+      this.survivor.actionTimer = 45;
+      this.survivor.decisionCooldown = 0.5;
+    }
+  }
+
+  private applyDisasterShockToSurvivor(x: number, z: number, radius: number, maxDamage: number) {
+    if (!this.survivor.alive) return;
+    const d = Math.hypot(this.survivor.x - x, this.survivor.z - z);
+    if (d < radius) {
+      const falloff = 1 - d / radius;
+      const dmg = Math.round(maxDamage * falloff);
+      if (dmg > 4) {
+        this.survivor.needs.health = Math.max(0, this.survivor.needs.health - dmg);
+        this.survivor.hitFlash = 1.0;
+      }
+      this.survivor.needs.mood = Math.max(5, this.survivor.needs.mood - 18);
+      const awayX = this.survivor.x - x || 1;
+      const awayZ = this.survivor.z - z || 1;
+      const len = Math.hypot(awayX, awayZ) || 1;
+      const fleeX = this.survivor.x + (awayX / len) * 6.5;
+      const fleeZ = this.survivor.z + (awayZ / len) * 6.5;
+      if (isWalkable(fleeX, fleeZ)) {
+        this.survivor.action = 'fleeing';
+        this.survivor.actionLabel = 'Fleeing divine strike';
+        this.survivor.thought = 'The heavens are angry! Take cover!';
+        this.survivor.targetX = fleeX;
+        this.survivor.targetZ = fleeZ;
+        this.survivor.actionTimer = 18;
+      }
+    }
+  }
+
+  // =========================================================================
+  // 24/7 SIMULATION TICK LOOP
+  // =========================================================================
+
+  private tick() {
+    const now = Date.now();
+    const realDt = Math.min(2.0, Math.max(0.05, (now - this.lastTickMs) / 1000));
+    this.lastTickMs = now;
+
+    if (this.speed > 0) {
+      const simDt = realDt * this.speed;
+      this.stepSimulationCore(simDt, realDt, false);
+      this.revision++;
+      this.dirty = true;
+    }
+
+    if (this.connectedObservers > 0) {
+      this.broadcastState();
+    }
+
+    if (this.dirty && now - this.lastSaveMs >= SAVE_INTERVAL_MS) {
+      this.saveToDisk();
+    }
+  }
+
+  private broadcastState() {
+    this.onTickBroadcast(this.getSnapshot(false));
+  }
+
+  private stepSimulationCore(simDt: number, visualDt: number, isOfflineCatchup: boolean) {
+    // 1. Advance age & real-time local clock
+    const dayDelta = simDt / SECONDS_PER_DAY;
+    if (this.survivor.alive) {
+      this.survivor.ageDays += dayDelta;
+    }
+
+    if (this.realTimeSynced && !isOfflineCatchup) {
+      const prevTod = this.timeOfDay;
+      this.timeOfDay = getLocalTimeOfDayInZone(this.timeZoneId);
+      if (this.timeOfDay < prevTod - 0.5) {
+        this.day += 1;
+        this.addChronicle(`A new day (Day ${this.day}) dawned over Hearthvale.`, 'neutral');
+      }
+    } else {
+      this.timeOfDay += dayDelta;
+      while (this.timeOfDay >= 1) {
+        this.timeOfDay -= 1;
+        this.day += 1;
+        this.addChronicle(`Dawn of Day ${this.day} broke over Hearthvale.`, 'neutral');
+      }
+    }
+
+    // 2. Weather Progression (Live vs Auto)
+    if (this.weatherMode === 'auto') {
+      this.ensureForecastQueue();
+      this.weatherTimer -= simDt;
+      if (this.weatherTimer <= 0) {
+        const prev = this.weather;
+        const nextSeg = this.weatherQueue.shift() ?? this.pickNextWeatherSegment(prev);
+        this.weather = nextSeg.weather;
+        this.weatherTimer = nextSeg.durationSec;
+        this.ensureForecastQueue();
+        if (this.weather !== prev) {
+          const msg: Record<WeatherType, string> = {
+            clear: 'The skies cleared into sunshine.',
+            rain: 'Rain clouds drifted over the ridge.',
+            icy: 'Freezing air glazed the meadow and pond with ice.',
+            snow: 'A cold front brought falling snow to the valley.',
+            storm: 'Lightning crackled as a thunderstorm rolled in!',
+          };
+          this.addChronicle(
+            msg[this.weather],
+            this.weather === 'storm' || this.weather === 'icy' ? 'disaster' : 'neutral'
+          );
+        }
+      }
+    }
+
+    // Natural storm lightning
+    if (!isOfflineCatchup && this.weather === 'storm' && Math.random() < visualDt * 0.14) {
+      const a = Math.random() * Math.PI * 2;
+      const r = 8 + Math.random() * 20;
+      this.onFxBroadcast({ type: 'natural_lightning', x: Math.cos(a) * r, z: Math.sin(a) * r });
+    }
+
+    const temperatureC = this.computeCurrentTemperatureC();
+    const targetSnow = this.weather === 'snow' ? 1 : 0;
+    const targetIce = this.weather === 'icy' || temperatureC <= 0 ? 1 : 0;
+    const targetWet = this.weather === 'rain' || this.weather === 'storm' ? 1 : 0;
+    const envStep = Math.min(1, isOfflineCatchup ? simDt * 0.002 : visualDt * 0.16);
+    this.snowCover += (targetSnow - this.snowCover) * envStep;
+    this.iceCover += (targetIce - this.iceCover) * envStep;
+    this.wetness += (targetWet - this.wetness) * envStep;
+
+    // 3. Resources regrowth & natural saplings
+    let treeCount = 0;
+    let berryCount = 0;
+    for (const r of this.resources) {
+      if (r.kind === 'pine' || r.kind === 'oak') treeCount++;
+      if (r.kind === 'berries') berryCount++;
+      if (r.growth < 1) {
+        r.growth = Math.min(1, r.growth + (isOfflineCatchup ? 1 : visualDt * 2.8));
+      }
+      if (r.shakeTimer > 0) {
+        r.shakeTimer = Math.max(0, r.shakeTimer - visualDt);
+      }
+      if (r.kind === 'berries' && r.amount < r.maxAmount) {
+        const weatherRate =
+          this.weather === 'rain'
+            ? 1.8
+            : this.weather === 'snow' || this.weather === 'icy'
+              ? 0.25
+              : 1.0;
+        r.regrowTimer += simDt * weatherRate;
+        if (r.regrowTimer > 5400) {
+          r.regrowTimer = 0;
+          r.amount = Math.min(r.maxAmount, r.amount + 2);
+        }
+      }
+    }
+
+    if (
+      treeCount < 14 &&
+      Math.random() < (simDt / 7200) * (this.weather === 'rain' ? 1.6 : 0.7)
+    ) {
+      const a = Math.random() * Math.PI * 2;
+      const rad = 11 + Math.random() * 14;
+      const sx = Math.cos(a) * rad;
+      const sz = Math.sin(a) * rad;
+      if (
+        isWalkable(sx, sz) &&
+        !this.structures.some((st) => Math.hypot(st.x - sx, st.z - sz) < 4.5)
+      ) {
+        this.spawnResource(Math.random() > 0.5 ? 'pine' : 'oak', sx, sz, false, isOfflineCatchup);
+      }
+    }
+    if (berryCount < 4 && Math.random() < simDt / 9000) {
+      const a = Math.random() * Math.PI * 2;
+      const rad = 8 + Math.random() * 14;
+      const sx = Math.cos(a) * rad;
+      const sz = Math.sin(a) * rad;
+      if (isWalkable(sx, sz)) {
+        this.spawnResource('berries', sx, sz, false, isOfflineCatchup);
+      }
+    }
+
+    // 4. Structures (campfire burn ~5h, garden crops ~10h)
+    for (const st of this.structures) {
+      if (st.buildProgress < 1) continue;
+      if (st.kind === 'campfire' && st.fuel > 0) {
+        const rainDrain = this.weather === 'rain' ? 1.8 : this.weather === 'storm' ? 2.5 : 1.0;
+        st.fuel = Math.max(0, st.fuel - (100 / 18000) * rainDrain * simDt);
+      }
+      if (st.kind === 'garden' && st.cropGrowth < 1) {
+        const rate =
+          this.weather === 'rain'
+            ? 1 / 24000
+            : this.weather === 'snow' || this.weather === 'icy'
+              ? 1 / 90000
+              : 1 / 36000;
+        st.cropGrowth = Math.min(1, st.cropGrowth + rate * simDt);
+      }
+    }
+
+    // 5. Autonomous Survivor AI
+    stepSurvivorAI(simDt, visualDt, {
+      day: this.day,
+      timeOfDay: this.timeOfDay,
+      temperatureC,
+      weather: this.weather,
+      conditionText: this.getCurrentConditionText(),
+      snowCover: this.snowCover,
+      iceCover: this.iceCover,
+      isOfflineCatchup,
+      resources: this.resources,
+      structures: this.structures,
+      survivor: this.survivor,
+      addChronicle: (text, tone) => this.addChronicle(text, tone),
+      onStructurePlanned: (st) => {
+        this.structures.push(st);
+        if (!isOfflineCatchup) this.saveToDisk();
+      },
+      onStructureCompleted: (st) => {
+        if (!isOfflineCatchup) {
+          this.onFxBroadcast({
+            type: 'structure_completed',
+            x: st.x,
+            z: st.z,
+            kind: st.kind,
+          });
+          this.saveToDisk();
+        }
+      },
+      onResourceHarvested: (res, depleted) => {
+        if (!isOfflineCatchup) {
+          this.onFxBroadcast({
+            type: 'harvest',
+            x: res.x,
+            z: res.z,
+            kind: res.kind,
+            depleted,
+          });
+        }
+        if (depleted) {
+          this.removeResource(res);
+        }
+      },
+      onActionSound: (kind) => {
+        if (!isOfflineCatchup && this.connectedObservers > 0) {
+          this.onFxBroadcast({ type: 'sound', kind });
+        }
+      },
+      onSurvivorDied: () => {
+        const grave: WorldStructure = {
+          id: this.nextId('grave'),
+          kind: 'gravestone',
+          x: this.survivor.x,
+          z: this.survivor.z,
+          rotation: 0,
+          hp: 500,
+          maxHp: 500,
+          buildProgress: 1,
+          woodRequired: 0,
+          stoneRequired: 0,
+          woodDelivered: 0,
+          stoneDelivered: 0,
+          cropGrowth: 0,
+          fuel: 0,
+          builtAtDay: this.day,
+          label: `Here lies ${this.survivor.name} (Gen ${this.survivor.generation})`,
+        };
+        this.structures.push(grave);
+        this.saveToDisk();
+      },
+      nextId: (prefix) => this.nextId(prefix),
+    });
+  }
+
+  // =========================================================================
+  // HELPERS, SEEDING & ATOMIC DISK PERSISTENCE
+  // =========================================================================
+
+  private nextId(prefix: string): string {
+    return `${prefix}_${this.idCounter++}`;
+  }
+
+  private formatClock(): string {
+    const totalMinutes = Math.floor(this.timeOfDay * 24 * 60) % (24 * 60);
+    const hh = String(Math.floor(totalMinutes / 60)).padStart(2, '0');
+    const mm = String(totalMinutes % 60).padStart(2, '0');
+    return `${hh}:${mm}`;
+  }
+
+  private addChronicle(text: string, tone: ChronicleEntry['tone'] = 'neutral') {
+    const entry: ChronicleEntry = {
+      id: this.nextId('log'),
+      day: this.day,
+      timeStr: this.formatClock(),
+      text,
+      tone,
+    };
+    this.chronicle = [entry, ...this.chronicle].slice(0, 28);
+  }
+
+  private computeCurrentTemperatureC(): number {
+    if (this.weatherMode === 'live' && this.liveWeather && this.realTimeSynced) {
+      return this.liveWeather.current.tempC;
+    }
+    const sunCurve = Math.sin((this.timeOfDay - 0.25) * Math.PI * 2);
+    let temp = 12.5 + sunCurve * 8.5;
+    if (this.weather === 'rain') temp -= 4.5;
+    if (this.weather === 'storm') temp -= 6.5;
+    if (this.weather === 'icy') temp -= 13.5;
+    if (this.weather === 'snow') temp -= 15.5;
+    return Math.round(temp);
+  }
+
+  private getCurrentConditionText(): string {
+    if (this.weatherMode === 'live' && this.liveWeather) {
+      return this.liveWeather.current.conditionText;
+    }
+    const labels: Record<WeatherType, string> = {
+      clear: 'Clear Skies',
+      rain: 'Rainfall',
+      icy: 'Freezing Ice',
+      snow: 'Snowfall',
+      storm: 'Thunderstorm',
+    };
+    return labels[this.weather];
+  }
+
+  private pickNextWeatherSegment(prev: WeatherType): { weather: WeatherType; durationSec: number } {
+    const r = Math.random();
+    let weather: WeatherType;
+    if (prev === 'clear') {
+      weather = r < 0.32 ? 'clear' : r < 0.56 ? 'rain' : r < 0.74 ? 'icy' : r < 0.9 ? 'snow' : 'storm';
+    } else if (prev === 'storm') {
+      weather = r < 0.45 ? 'rain' : r < 0.8 ? 'clear' : 'icy';
+    } else if (prev === 'icy') {
+      weather = r < 0.42 ? 'snow' : r < 0.78 ? 'clear' : 'icy';
+    } else if (prev === 'snow') {
+      weather = r < 0.4 ? 'clear' : r < 0.75 ? 'icy' : 'snow';
+    } else {
+      weather = r < 0.46 ? 'clear' : r < 0.72 ? 'rain' : r < 0.88 ? 'storm' : 'icy';
+    }
+    const durationSec = (2 + Math.random() * 4) * 3600;
+    return { weather, durationSec };
+  }
+
+  private ensureForecastQueue() {
+    while (this.weatherQueue.length < 12) {
+      const prev =
+        this.weatherQueue.length > 0
+          ? this.weatherQueue[this.weatherQueue.length - 1].weather
+          : this.weather;
+      this.weatherQueue.push(this.pickNextWeatherSegment(prev));
+    }
+  }
+
+  private spawnResource(
+    kind: ResourceKind,
+    x: number,
+    z: number,
+    blessedByGod: boolean,
+    instant = false
+  ): WorldResource {
+    const maxAmount =
+      kind === 'pine' || kind === 'oak'
+        ? 4
+        : kind === 'rock'
+          ? 4
+          : kind === 'berries'
+            ? 5
+            : 1;
+    const res: WorldResource = {
+      id: this.nextId(kind),
+      kind,
+      x,
+      z,
+      rotation: Math.random() * Math.PI * 2,
+      scale: 0.88 + Math.random() * 0.28,
+      amount: maxAmount,
+      maxAmount,
+      regrowTimer: 0,
+      growth: instant ? 1 : 0.05,
+      shakeTimer: 0,
+      blessedByGod,
+    };
+    this.resources.push(res);
+    return res;
+  }
+
+  private removeResource(res: WorldResource) {
+    const idx = this.resources.findIndex((r) => r.id === res.id);
+    if (idx >= 0) this.resources.splice(idx, 1);
+  }
+
+  private seedInitialWorld(keepLocation: boolean) {
+    this.startedAtMs = Date.now();
+    this.day = 1;
+    this.realTimeSynced = true;
+    this.speed = 1;
+    this.timeOfDay = getLocalTimeOfDayInZone(this.timeZoneId);
+    this.weatherMode = 'live';
+    this.weather = keepLocation && this.liveWeather ? this.liveWeather.current.weather : 'clear';
+    this.weatherTimer = 14400;
+    this.weatherQueue = [];
+    this.ensureForecastQueue();
+    this.snowCover = this.weather === 'snow' ? 0.72 : 0;
+    this.iceCover = this.weather === 'icy' ? 0.8 : 0;
+    this.wetness = this.weather === 'rain' || this.weather === 'storm' ? 0.75 : 0;
+    this.resources = [];
+    this.structures = [];
+    this.chronicle = [];
+    this.survivor = createInitialSurvivor(1);
+
+    const spawnBatch = (
+      kind: ResourceKind,
+      count: number,
+      minR: number,
+      maxR: number,
+      preferParks: boolean
+    ) => {
+      let tries = 0;
+      let made = 0;
+      const hasRealParks = Boolean(this.mapProfile && this.mapProfile.parks.length > 0);
+      while (made < count && tries < count * 18) {
+        tries++;
+        const a = Math.random() * Math.PI * 2;
+        const r = minR + Math.random() * (maxR - minR);
+        const x = Math.cos(a) * r;
+        const z = Math.sin(a) * r;
+        if (!isWalkable(x, z)) continue;
+        // Keep natural trees/rocks off paved streets when real map is active
+        if (this.mapProfile) {
+          const road = getRoadInfluenceAt(x, z);
+          if (road.strength > 0.35 && road.kind !== 'path') continue;
+          if (preferParks && hasRealParks && made < Math.ceil(count * 0.55) && tries < count * 10) {
+            const park = getParkInfluenceAt(x, z);
+            if (!park.inPark) continue;
+          }
+        }
+        if (this.resources.some((res) => Math.hypot(res.x - x, res.z - z) < 2.6)) continue;
+        this.spawnResource(kind, x, z, false, true);
+        made++;
+      }
+    };
+
+    spawnBatch('pine', 18, 9, 26, true);
+    spawnBatch('oak', 12, 7.5, 24, true);
+    spawnBatch('berries', 9, 5.5, 20, true);
+    spawnBatch('rock', 11, 7.5, 25, false);
+
+    // Ensure survivor spawns on dry land if a real river passes through (0, 0)
+    this.relocateEntitiesOutOfWater();
+
+    this.addChronicle(
+      this.mapProfile
+        ? `${this.survivor.name} stepped into a real-map valley sculpted from ${this.mapProfile.locationName}.`
+        : `${this.survivor.name} stepped into Hearthvale on a 24/7 living server—synced to real time and local weather.`,
+      'milestone'
+    );
+  }
+
+  public saveToDisk() {
+    try {
+      const payload: PersistedServerWorld = {
+        version: 3,
+        savedAtMs: Date.now(),
+        startedAtMs: this.startedAtMs,
+        day: this.day,
+        timeOfDay: this.timeOfDay,
+        realTimeSynced: this.realTimeSynced,
+        speed: this.speed,
+        weather: this.weather,
+        weatherMode: this.weatherMode,
+        weatherTimer: this.weatherTimer,
+        weatherQueue: this.weatherQueue,
+        snowCover: this.snowCover,
+        iceCover: this.iceCover,
+        wetness: this.wetness,
+        idCounter: this.idCounter,
+        locationName: this.locationName,
+        timeZoneId: this.timeZoneId,
+        locationLocked: this.locationLocked,
+        coordsSource: this.coordsSource,
+        savedCoords:
+          this.locationLocked || this.coordsSource === 'manual' || this.coordsSource === 'gps'
+            ? this.savedCoords
+            : null,
+        mapProfile: this.mapProfile,
+        survivor: this.survivor,
+        resources: this.resources,
+        structures: this.structures,
+        chronicle: this.chronicle.slice(0, 28),
+      };
+      const tmpPath = `${this.saveFilePath}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
+      fs.renameSync(tmpPath, this.saveFilePath);
+      this.lastSaveMs = Date.now();
+      this.dirty = false;
+    } catch (err) {
+      console.error('Failed to save Hearthvale world to disk:', err);
+    }
+  }
+
+  private loadFromDisk(): boolean {
+    try {
+      if (!fs.existsSync(this.saveFilePath)) return false;
+      const raw = fs.readFileSync(this.saveFilePath, 'utf8');
+      const saved = JSON.parse(raw) as PersistedServerWorld;
+      if (!saved || saved.version !== 3 || !saved.survivor) return false;
+
+      this.startedAtMs = saved.startedAtMs || Date.now();
+      this.day = saved.day || 1;
+      this.timeZoneId = saved.timeZoneId || 'UTC';
+      this.timeOfDay =
+        typeof saved.timeOfDay === 'number'
+          ? saved.timeOfDay
+          : getLocalTimeOfDayInZone(this.timeZoneId);
+      this.realTimeSynced = saved.realTimeSynced ?? true;
+      this.speed = ALLOWED_SPEEDS.has(saved.speed) ? saved.speed : 1;
+      this.weather = saved.weather || 'clear';
+      this.weatherMode = ALLOWED_WEATHER_MODES.has(saved.weatherMode) ? saved.weatherMode : 'live';
+      this.weatherTimer = saved.weatherTimer || 14400;
+      this.weatherQueue = Array.isArray(saved.weatherQueue) ? saved.weatherQueue : [];
+      this.ensureForecastQueue();
+      this.snowCover = saved.snowCover || 0;
+      this.iceCover = saved.iceCover || 0;
+      this.wetness = saved.wetness || 0;
+      this.idCounter = saved.idCounter || 100;
+      this.locationName = saved.locationName || 'Detecting location…';
+      this.locationLocked = Boolean(saved.locationLocked);
+      if (
+        saved.savedCoords &&
+        (saved.locationLocked || saved.coordsSource === 'manual' || saved.coordsSource === 'gps')
+      ) {
+        this.savedCoords = saved.savedCoords;
+        this.coordsSource = saved.coordsSource || 'manual';
+      } else {
+        this.savedCoords = null;
+        this.coordsSource = 'auto';
+        this.locationLocked = false;
+      }
+      if (saved.mapProfile && Array.isArray(saved.mapProfile.elevationValues)) {
+        this.mapProfile = saved.mapProfile;
+        setActiveMapProfile(this.mapProfile);
+      } else {
+        this.mapProfile = null;
+        setActiveMapProfile(null);
+      }
+      this.survivor = saved.survivor;
+      this.resources = Array.isArray(saved.resources) ? saved.resources : [];
+      this.structures = Array.isArray(saved.structures) ? saved.structures : [];
+      this.chronicle = Array.isArray(saved.chronicle) ? saved.chronicle : [];
+
+      // If the server was restarted after downtime, catch up elapsed real time
+      const downtimeSec = Math.min(
+        7 * SECONDS_PER_DAY,
+        Math.max(0, (Date.now() - (saved.savedAtMs || Date.now())) / 1000)
+      );
+      if (downtimeSec >= 20 && this.survivor.alive && this.speed > 0) {
+        const prevStructures = this.survivor.structuresBuilt;
+        let remaining = downtimeSec;
+        while (remaining > 0 && this.survivor.alive) {
+          const chunk = Math.min(30, remaining);
+          remaining -= chunk;
+          this.stepSimulationCore(chunk, 0.05, true);
+        }
+        const builtDelta = this.survivor.structuresBuilt - prevStructures;
+        const durLabel = formatDurationCompact(downtimeSec);
+        if (this.survivor.alive) {
+          this.addChronicle(
+            builtDelta > 0
+              ? `After server downtime (${durLabel}), ${this.survivor.name} survived and finished ${builtDelta} structure${builtDelta > 1 ? 's' : ''}.`
+              : `After server downtime (${durLabel}), ${this.survivor.name} kept living in Hearthvale.`,
+            'milestone'
+          );
+        }
+        this.saveToDisk();
+      }
+      return true;
+    } catch (err) {
+      console.error('Failed to load Hearthvale world from disk, starting fresh:', err);
+      return false;
+    }
+  }
+}

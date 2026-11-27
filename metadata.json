@@ -1,0 +1,6 @@
+{
+  "name": "Hearthvale",
+  "description": "An autonomous 3D survival world where an AI inhabitant builds a living settlement through day, night, rain, and snow while you intervene as a benevolent or destructive god.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

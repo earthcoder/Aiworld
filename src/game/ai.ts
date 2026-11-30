@@ -1,11 +1,17 @@
 import { isWalkable, PLAYABLE_RADIUS } from './terrainMath';
 import {
   formatDurationCompact,
+  JOB_LABELS,
   STRUCTURE_BLUEPRINTS,
+  TRAIT_CATALOG,
+  type AIJobRole,
   type ChronicleEntry,
+  type SquadMemberDraft,
   type StructureKind,
   type SurvivorState,
+  type TraitId,
   type WeatherType,
+  type WildlifeEntity,
   type WorldResource,
   type WorldStructure,
 } from './types';
@@ -23,10 +29,14 @@ export const SURVIVOR_NAMES = [
   'Lina',
   'Torin',
   'Sora',
+  'Kael',
+  'Tessa',
+  'Finn',
+  'Nora',
 ];
 
 export const RESIDENT_TUNIC_PALETTE = [
-  '#39637a', // Slate Blue (Alden)
+  '#39637a', // Slate Blue
   '#a64d56', // Warm Terracotta Rose
   '#4c7a52', // Pine Moss Green
   '#8c6239', // Ochre Amber
@@ -45,6 +55,91 @@ export const STAGE_NAMES = [
   'Hearthvale Architect',
 ];
 
+const CHALLENGE_TRAITS: TraitId[] = ['blind', 'one_legged', 'frail'];
+const SKILL_TRAITS: TraitId[] = [
+  'master_builder',
+  'sharp_eyed',
+  'iron_miner',
+  'charismatic',
+  'hearth_keeper',
+  'green_thumb',
+];
+const PERSONALITY_TRAITS: TraitId[] = ['hot_headed', 'romantic', 'stubborn', 'kind_hearted'];
+
+export function hasTrait(s: Pick<SurvivorState, 'traits'>, trait: TraitId): boolean {
+  return Array.isArray(s.traits) && s.traits.includes(trait);
+}
+
+/** Roll 2 distinctive traits for an autonomous resident. */
+export function rollRandomTraits(forceChallenge = false): TraitId[] {
+  const picked: TraitId[] = [];
+  const pickOne = (pool: TraitId[]) => {
+    const filtered = pool.filter((t) => !picked.includes(t));
+    if (filtered.length === 0) return;
+    picked.push(filtered[Math.floor(Math.random() * filtered.length)]);
+  };
+
+  if (forceChallenge || Math.random() < 0.34) {
+    pickOne(CHALLENGE_TRAITS);
+    // Avoid contradictory blind + sharp_eyed combo
+    const compatibleSkills = picked.includes('blind')
+      ? SKILL_TRAITS.filter((t) => t !== 'sharp_eyed')
+      : SKILL_TRAITS;
+    if (Math.random() < 0.72) {
+      pickOne(compatibleSkills);
+    } else {
+      pickOne(PERSONALITY_TRAITS);
+    }
+  } else {
+    pickOne(SKILL_TRAITS);
+    if (Math.random() < 0.78) {
+      pickOne(PERSONALITY_TRAITS);
+    } else {
+      pickOne(SKILL_TRAITS);
+    }
+  }
+  return picked;
+}
+
+/** Roll a fun, memorable 5-settler starter group (guarantees variety of skills, flaws & drama). */
+export function rollStarterSquadDraft(preferredNames?: string[]): SquadMemberDraft[] {
+  const shuffledNames = [...SURVIVOR_NAMES].sort(() => Math.random() - 0.5);
+  const challengeSlot = Math.floor(Math.random() * 5);
+  const secondChallengeSlot = Math.random() < 0.55 ? (challengeSlot + 2) % 5 : -1;
+
+  const squad: SquadMemberDraft[] = [];
+  for (let i = 0; i < 5; i++) {
+    const name = (preferredNames && preferredNames[i]) || shuffledNames[i % shuffledNames.length];
+    const forceChallenge = i === challengeSlot || i === secondChallengeSlot;
+    squad.push({
+      name,
+      traits: rollRandomTraits(forceChallenge),
+      tunicColor: RESIDENT_TUNIC_PALETTE[i % RESIDENT_TUNIC_PALETTE.length],
+    });
+  }
+  return squad;
+}
+
+export function recommendJobForTraits(s: SurvivorState): AIJobRole {
+  if (s.isLeader) return 'leader';
+  if (hasTrait(s, 'blind') || hasTrait(s, 'one_legged')) {
+    return hasTrait(s, 'hearth_keeper') ? 'caretaker' : 'builder';
+  }
+  if (hasTrait(s, 'sharp_eyed')) return 'hunter';
+  if (hasTrait(s, 'iron_miner')) return 'miner';
+  if (hasTrait(s, 'master_builder')) return 'builder';
+  if (hasTrait(s, 'green_thumb')) return 'forager';
+  if (hasTrait(s, 'hearth_keeper') || hasTrait(s, 'frail')) return 'caretaker';
+  const fallback: AIJobRole[] = ['builder', 'forager', 'miner', 'hunter', 'caretaker'];
+  const hash = s.name.split('').reduce((a, c) => a + c.charCodeAt(0), 0);
+  return fallback[hash % fallback.length];
+}
+
+export function setSpeech(s: SurvivorState, text: string, durationSec = 14) {
+  s.speechText = text;
+  s.speechTimer = durationSec;
+}
+
 export interface CreateSurvivorOptions {
   id?: string;
   name?: string;
@@ -54,6 +149,8 @@ export interface CreateSurvivorOptions {
   householdId?: string;
   ownerUid?: string | null;
   ownerName?: string | null;
+  traits?: TraitId[];
+  job?: AIJobRole;
 }
 
 export interface AIWorldContext {
@@ -67,6 +164,7 @@ export interface AIWorldContext {
   isOfflineCatchup?: boolean;
   resources: WorldResource[];
   structures: WorldStructure[];
+  wildlife: WildlifeEntity[];
   survivor: SurvivorState;
   allSurvivors: SurvivorState[];
   addChronicle: (text: string, tone?: ChronicleEntry['tone']) => void;
@@ -78,7 +176,7 @@ export interface AIWorldContext {
   onSocialEncounter?: (
     a: SurvivorState,
     b: SurvivorState,
-    kind: 'chat' | 'trade' | 'partner' | 'child'
+    kind: 'chat' | 'trade' | 'partner' | 'child' | 'argue' | 'vote'
   ) => void;
   onWelcomeFamilyMember?: (
     parentA: SurvivorState,
@@ -100,6 +198,10 @@ export function createInitialSurvivor(
   const tunicColor =
     opts.tunicColor || RESIDENT_TUNIC_PALETTE[(generation - 1) % RESIDENT_TUNIC_PALETTE.length];
   const householdId = opts.householdId || `hh_${id}`;
+  const traits =
+    Array.isArray(opts.traits) && opts.traits.length > 0
+      ? opts.traits.filter((t) => Boolean(TRAIT_CATALOG[t])).slice(0, 3)
+      : rollRandomTraits(false);
 
   return {
     id,
@@ -111,10 +213,19 @@ export function createInitialSurvivor(
     homeZ: z,
     ownerUid: opts.ownerUid ?? null,
     ownerName: opts.ownerName ?? null,
+    traits,
+    job: opts.job ?? 'unassigned',
+    isLeader: false,
+    toolTier: 0,
+    hasSpear: false,
+    hasFurCloak: false,
+    hasMobilityAid: false,
+    speechText: null,
+    speechTimer: 0,
     partnerId: null,
     partnerName: null,
     relationships: {},
-    socialCooldown: 45,
+    socialCooldown: 28,
     x,
     z,
     facing: 0.3,
@@ -123,25 +234,29 @@ export function createInitialSurvivor(
     action: 'idle',
     actionLabel: 'Surveying the valley',
     thought: opts.ownerName
-      ? `Arrived in Hearthvale for ${opts.ownerName}. Ready to build and meet the neighbors.`
-      : generation === 1
-        ? 'A quiet valley. I will adapt to the weather here and build a home over time.'
-        : 'New ground in the valley. Let me set up camp and see who else lives nearby.',
+      ? `Dropped into Hearthvale for ${opts.ownerName}. Time to meet everyone and survive!`
+      : traits.includes('blind')
+        ? 'I cannot see the ridge, but I can hear the wind and work timber by touch.'
+        : traits.includes('one_legged')
+          ? 'One good leg is enough—get me a crutch and a workbench and I will build a village.'
+          : 'Dropped into a living valley. Better light a fire, dig for stone, and see who we can trust.',
     targetEntityId: null,
     actionTimer: 0,
     decisionCooldown: 1.0,
     needs: {
       health: 100,
-      hunger: 84,
+      hunger: 86,
       warmth: 85,
       energy: 92,
       mood: 76,
-      social: 72,
+      social: 68,
     },
     inventory: {
       wood: 2,
       stone: 1,
       food: 3,
+      ore: 0,
+      hide: 0,
     },
     skills: {
       foraging: 1,
@@ -166,7 +281,7 @@ export function createInitialSurvivor(
   };
 }
 
-/** Backfills Stage 1/2 fields on migrated v3 saves without losing progress. */
+/** Backfills Stage 1/2/3 fields on migrated saves without losing progress. */
 export function normalizeSurvivorState(raw: Partial<SurvivorState>, fallbackIdx = 0): SurvivorState {
   const base = createInitialSurvivor(raw.generation || 1, {
     id: raw.id || `survivor_${fallbackIdx + 1}`,
@@ -178,6 +293,10 @@ export function normalizeSurvivorState(raw: Partial<SurvivorState>, fallbackIdx 
     householdId: raw.householdId || `hh_${raw.id || `survivor_${fallbackIdx + 1}`}`,
     ownerUid: raw.ownerUid ?? null,
     ownerName: raw.ownerName ?? null,
+    traits:
+      Array.isArray(raw.traits) && raw.traits.length > 0
+        ? raw.traits.filter((t) => Boolean(TRAIT_CATALOG[t]))
+        : rollRandomTraits(fallbackIdx === 1),
   });
 
   return {
@@ -190,11 +309,23 @@ export function normalizeSurvivorState(raw: Partial<SurvivorState>, fallbackIdx 
     homeZ: typeof raw.homeZ === 'number' ? raw.homeZ : base.z,
     ownerUid: raw.ownerUid ?? null,
     ownerName: raw.ownerName ?? null,
+    traits:
+      Array.isArray(raw.traits) && raw.traits.length > 0
+        ? raw.traits.filter((t) => Boolean(TRAIT_CATALOG[t]))
+        : base.traits,
+    job: raw.job && JOB_LABELS[raw.job] ? raw.job : 'unassigned',
+    isLeader: Boolean(raw.isLeader),
+    toolTier: typeof raw.toolTier === 'number' ? raw.toolTier : 0,
+    hasSpear: Boolean(raw.hasSpear),
+    hasFurCloak: Boolean(raw.hasFurCloak),
+    hasMobilityAid: Boolean(raw.hasMobilityAid),
+    speechText: typeof raw.speechText === 'string' ? raw.speechText : null,
+    speechTimer: typeof raw.speechTimer === 'number' ? raw.speechTimer : 0,
     partnerId: raw.partnerId ?? null,
     partnerName: raw.partnerName ?? null,
     relationships:
       raw.relationships && typeof raw.relationships === 'object' ? { ...raw.relationships } : {},
-    socialCooldown: typeof raw.socialCooldown === 'number' ? raw.socialCooldown : 30,
+    socialCooldown: typeof raw.socialCooldown === 'number' ? raw.socialCooldown : 24,
     needs: {
       health: raw.needs?.health ?? 100,
       hunger: raw.needs?.hunger ?? 80,
@@ -207,6 +338,8 @@ export function normalizeSurvivorState(raw: Partial<SurvivorState>, fallbackIdx 
       wood: raw.inventory?.wood ?? 2,
       stone: raw.inventory?.stone ?? 1,
       food: raw.inventory?.food ?? 3,
+      ore: raw.inventory?.ore ?? 0,
+      hide: raw.inventory?.hide ?? 0,
     },
     skills: {
       foraging: raw.skills?.foraging ?? 1,
@@ -265,11 +398,13 @@ function pickNextStructureToBuild(
     weather === 'rain' ||
     weather === 'storm';
 
-  // Essential survival camp for every neighborhood
+  // Essential survival camp for every neighborhood (campfire -> lean-to -> workbench -> minepit -> cabin)
   if (countOf('campfire') === 0) return 'campfire';
   if (countOf('leanto') === 0 && countOf('cabin') === 0 && countOf('cottage') === 0) {
     return 'leanto';
   }
+  if (countOf('workbench') === 0) return 'workbench';
+  if (countOf('minepit') === 0) return 'minepit';
   if (freezingOrWet && countOf('cabin') === 0) return 'cabin';
   if (countOf('garden') === 0) return 'garden';
   if (countOf('cabin') === 0) return 'cabin';
@@ -367,41 +502,145 @@ function findNearestResource(
 }
 
 function resolveSocialEncounter(a: SurvivorState, b: SurvivorState, ctx: AIWorldContext): boolean {
-  const midX = (a.x + b.x) * 0.5;
-  const midZ = (a.z + b.z) * 0.5;
-
-  // Face each other warmly
+  // Face each other
   a.facing = Math.atan2(b.x - a.x, b.z - a.z);
   b.facing = Math.atan2(a.x - b.x, a.z - b.z);
 
-  const curRel = a.relationships[b.id] ?? 0;
+  const curRelAB = a.relationships[b.id] ?? 0;
+  const curRelBA = b.relationships[a.id] ?? 0;
+  const avgRel = (curRelAB + curRelBA) * 0.5;
 
-  // 1. Check if they can form a family & move onto the same homestead!
+  // 0. Check for personality clash -> Heated Argument / Rivalry / Hate!
+  const frictionChance =
+    (hasTrait(a, 'hot_headed') ? 0.34 : 0) +
+    (hasTrait(b, 'hot_headed') ? 0.34 : 0) +
+    (hasTrait(a, 'stubborn') && hasTrait(b, 'stubborn') ? 0.28 : 0) +
+    (avgRel < -15 ? 0.32 : 0) +
+    (a.needs.mood < 42 || b.needs.mood < 42 ? 0.16 : 0) -
+    (hasTrait(a, 'kind_hearted') || hasTrait(b, 'kind_hearted') ? 0.22 : 0) -
+    (a.partnerId === b.id ? 0.65 : 0);
+
+  if (Math.random() < Math.max(0.04, Math.min(0.75, frictionChance)) && avgRel < 45) {
+    const drop = 16 + Math.floor(Math.random() * 14);
+    const nextAB = Math.max(-100, curRelAB - drop);
+    const nextBA = Math.max(-100, curRelBA - drop);
+    a.relationships[b.id] = nextAB;
+    b.relationships[a.id] = nextBA;
+    a.needs.mood = Math.max(5, a.needs.mood - 9);
+    b.needs.mood = Math.max(5, b.needs.mood - 9);
+    a.needs.social = Math.min(100, a.needs.social + 14);
+    b.needs.social = Math.min(100, b.needs.social + 14);
+    a.socialCooldown = 260;
+    b.socialCooldown = 260;
+
+    a.action = 'arguing';
+    b.action = 'arguing';
+    a.actionLabel = `Arguing with ${b.name}`;
+    b.actionLabel = `Arguing with ${a.name}`;
+    a.targetX = a.x;
+    a.targetZ = a.z;
+    b.targetX = b.x;
+    b.targetZ = b.z;
+    a.actionTimer = 18;
+    b.actionTimer = 18;
+
+    const linesA = [
+      `Pull your weight, ${b.name}!`,
+      `Stop hoarding the timber!`,
+      `You never listen to anyone!`,
+      `Stay away from my hearth!`,
+    ];
+    const linesB = [
+      `Do not tell me what to do, ${a.name}!`,
+      `I worked twice as hard as you!`,
+      `Mind your own camp!`,
+      `We should vote you out of council!`,
+    ];
+    const pick = Math.floor(Math.random() * linesA.length);
+    setSpeech(a, linesA[pick], 15);
+    setSpeech(b, linesB[pick], 15);
+    a.thought = `Had a bitter clash with ${b.name}. Hard to stand them right now.`;
+    b.thought = `${a.name} really gets under my skin.`;
+
+    if (nextAB <= -65 && curRelAB > -65) {
+      ctx.addChronicle(`${a.name} and ${b.name} became bitter rivals after a heated feud!`, 'danger');
+    } else if (nextAB <= -25 && curRelAB > -25) {
+      ctx.addChronicle(`${a.name} and ${b.name} argued loudly over camp duties.`, 'neutral');
+    }
+    ctx.onSocialEncounter?.(a, b, 'argue');
+    return true;
+  }
+
+  // 0.5 Elected Leader assigns a survival job based on traits!
+  const assigner = a.isLeader ? a : b.isLeader ? b : null;
+  const assignee = assigner === a ? b : assigner === b ? a : null;
   if (
-    curRel >= 72 &&
-    !a.partnerId &&
-    !b.partnerId &&
-    a.householdId !== b.householdId
+    assigner &&
+    assignee &&
+    !assignee.isLeader &&
+    avgRel > -30 &&
+    (assignee.job === 'unassigned' || Math.random() < 0.14)
   ) {
+    const idealJob = recommendJobForTraits(assignee);
+    if (assignee.job !== idealJob) {
+      const refuses = hasTrait(assignee, 'stubborn') && (assignee.relationships[assigner.id] ?? 0) < 10;
+      if (refuses) {
+        setSpeech(assigner, `Can you work as our ${JOB_LABELS[idealJob]}?`, 14);
+        setSpeech(assignee, `No thanks—I'll decide my own work!`, 14);
+        assignee.relationships[assigner.id] = Math.max(-100, (assignee.relationships[assigner.id] ?? 0) - 8);
+      } else {
+        assignee.job = idealJob;
+        const jobReason = hasTrait(assignee, 'blind')
+          ? `Your craft touch is unmatched—lead our ${JOB_LABELS[idealJob]} work!`
+          : hasTrait(assignee, 'one_legged')
+            ? `Stay close to camp as our ${JOB_LABELS[idealJob]}—we need your skill!`
+            : `We need you as our ${JOB_LABELS[idealJob]}, ${assignee.name}!`;
+        setSpeech(assigner, jobReason, 15);
+        setSpeech(assignee, `Count on me—I'm our ${JOB_LABELS[idealJob]} now!`, 15);
+        ctx.addChronicle(
+          `Leader ${assigner.name} assigned ${assignee.name} as ${JOB_LABELS[idealJob]}.`,
+          'milestone'
+        );
+      }
+      assigner.socialCooldown = 180;
+      assignee.socialCooldown = 180;
+      assigner.action = 'socializing';
+      assignee.action = 'socializing';
+      assigner.actionLabel = `Assigning job to ${assignee.name}`;
+      assignee.actionLabel = `Talking with Leader ${assigner.name}`;
+      assigner.targetX = assigner.x;
+      assigner.targetZ = assigner.z;
+      assignee.targetX = assignee.x;
+      assignee.targetZ = assignee.z;
+      assigner.actionTimer = 18;
+      assignee.actionTimer = 18;
+      ctx.onSocialEncounter?.(assigner, assignee, 'chat');
+      return true;
+    }
+  }
+
+  // 1. Fall in Love & Form a Family!
+  const loveThreshold = hasTrait(a, 'romantic') || hasTrait(b, 'romantic') ? 58 : 72;
+  if (curRelAB >= loveThreshold && curRelBA >= loveThreshold - 8 && !a.partnerId && !b.partnerId) {
     a.partnerId = b.id;
     a.partnerName = b.name;
     b.partnerId = a.id;
     b.partnerName = a.name;
 
-    // Move into the player-owned or more established homestead
-    const aPriority = (a.ownerUid ? 100 : 0) + a.structuresBuilt * 5;
-    const bPriority = (b.ownerUid ? 100 : 0) + b.structuresBuilt * 5;
-    const host = aPriority >= bPriority ? a : b;
-    const mover = host === a ? b : a;
-
-    const oldHousehold = mover.householdId;
-    mover.householdId = host.householdId;
-    mover.homeX = host.homeX;
-    mover.homeZ = host.homeZ;
-    // Reassign any structures owned by mover to the unified family household
-    for (const st of ctx.structures) {
-      if (st.householdId === oldHousehold) {
-        st.householdId = host.householdId;
+    // Move into the same household if separate
+    if (a.householdId !== b.householdId) {
+      const aPriority = (a.ownerUid ? 100 : 0) + a.structuresBuilt * 5;
+      const bPriority = (b.ownerUid ? 100 : 0) + b.structuresBuilt * 5;
+      const host = aPriority >= bPriority ? a : b;
+      const mover = host === a ? b : a;
+      const oldHousehold = mover.householdId;
+      mover.householdId = host.householdId;
+      mover.homeX = host.homeX;
+      mover.homeZ = host.homeZ;
+      for (const st of ctx.structures) {
+        if (st.householdId === oldHousehold) {
+          st.householdId = host.householdId;
+        }
       }
     }
 
@@ -411,36 +650,41 @@ function resolveSocialEncounter(a: SurvivorState, b: SurvivorState, ctx: AIWorld
     b.needs.social = 100;
     a.needs.mood = Math.min(100, a.needs.mood + 24);
     b.needs.mood = Math.min(100, b.needs.mood + 24);
-    a.socialCooldown = 480;
-    b.socialCooldown = 480;
+    a.socialCooldown = 420;
+    b.socialCooldown = 420;
 
     a.action = 'socializing';
     b.action = 'socializing';
-    a.actionLabel = `Celebrating family with ${b.name}`;
-    b.actionLabel = `Moving in with ${a.name}`;
-    a.thought = `${b.name} and I are starting a family together at our homestead!`;
-    b.thought = `Moving my belongings over to ${host.name}'s land—we're a family now!`;
+    a.actionLabel = `In love with ${b.name}`;
+    b.actionLabel = `In love with ${a.name}`;
+    setSpeech(a, `${b.name}, let's build our life together!`, 16);
+    setSpeech(b, `I feel the same, ${a.name}—always!`, 16);
+    a.thought = `${b.name} and I fell in love and are building a life together!`;
+    b.thought = `Sharing my life and hearth with ${a.name}!`;
     a.targetX = a.x;
     a.targetZ = a.z;
     b.targetX = b.x;
     b.targetZ = b.z;
-    a.actionTimer = 30;
-    b.actionTimer = 30;
+    a.actionTimer = 26;
+    b.actionTimer = 26;
 
-    ctx.addChronicle(
-      `${host.name} and ${mover.name} became partners! ${mover.name} moved into ${host.name}'s homestead.`,
-      'milestone'
-    );
+    ctx.addChronicle(`${a.name} and ${b.name} fell in love and became partners!`, 'milestone');
     ctx.onSocialEncounter?.(a, b, 'partner');
     return true;
   }
 
-  // 2. Check if they can barter/trade resources!
-  type TradeItem = 'wood' | 'stone' | 'food';
+  // 2. Barter / Share Resources (refused between bitter rivals!)
+  type TradeItem = 'wood' | 'stone' | 'food' | 'ore';
   const tradeOffer = (giver: SurvivorState, receiver: SurvivorState): TradeItem | null => {
-    if (giver.inventory.food >= 5 && receiver.inventory.food <= 2) return 'food';
-    if (giver.inventory.wood >= 6 && receiver.inventory.wood <= 3) return 'wood';
-    if (giver.inventory.stone >= 4 && receiver.inventory.stone <= 2) return 'stone';
+    if ((giver.relationships[receiver.id] ?? 0) <= -45) return null;
+    const needyDisability =
+      hasTrait(receiver, 'blind') || hasTrait(receiver, 'one_legged') || hasTrait(receiver, 'frail');
+    if (giver.inventory.food >= (needyDisability || hasTrait(giver, 'kind_hearted') ? 2 : 3) && receiver.inventory.food <= 1) {
+      return 'food';
+    }
+    if (giver.inventory.wood >= 4 && receiver.inventory.wood <= 1) return 'wood';
+    if (giver.inventory.stone >= 4 && receiver.inventory.stone <= 1) return 'stone';
+    if (giver.inventory.ore >= 2 && receiver.inventory.ore === 0) return 'ore';
     return null;
   };
 
@@ -459,15 +703,15 @@ function resolveSocialEncounter(a: SurvivorState, b: SurvivorState, ctx: AIWorld
       a.inventory[offerBA] += qtyBA;
     }
 
-    const gain = 18;
-    a.relationships[b.id] = Math.min(100, curRel + gain);
-    b.relationships[a.id] = Math.min(100, (b.relationships[a.id] ?? 0) + gain);
+    const gain = 16 + (hasTrait(a, 'charismatic') || hasTrait(b, 'charismatic') ? 6 : 0);
+    a.relationships[b.id] = Math.min(100, curRelAB + gain);
+    b.relationships[a.id] = Math.min(100, curRelBA + gain);
     a.needs.social = Math.min(100, a.needs.social + 28);
     b.needs.social = Math.min(100, b.needs.social + 28);
     a.needs.mood = Math.min(100, a.needs.mood + 10);
     b.needs.mood = Math.min(100, b.needs.mood + 10);
-    a.socialCooldown = 360;
-    b.socialCooldown = 360;
+    a.socialCooldown = 300;
+    b.socialCooldown = 300;
 
     a.action = 'trading';
     b.action = 'trading';
@@ -477,21 +721,27 @@ function resolveSocialEncounter(a: SurvivorState, b: SurvivorState, ctx: AIWorld
     a.targetZ = a.z;
     b.targetX = b.x;
     b.targetZ = b.z;
-    a.actionTimer = 24;
-    b.actionTimer = 24;
+    a.actionTimer = 20;
+    b.actionTimer = 20;
 
     if (offerAB && offerBA) {
-      a.thought = `Swapped ${qtyAB} ${offerAB} with ${b.name} for ${qtyBA} ${offerBA}. Fair trade!`;
-      b.thought = `Great barter with ${a.name}—got ${qtyAB} ${offerAB} for ${qtyBA} ${offerBA}.`;
+      setSpeech(a, `Trade ${qtyAB} ${offerAB} for ${qtyBA} ${offerBA}?`, 14);
+      setSpeech(b, `Deal! Just what I needed.`, 14);
+      a.thought = `Swapped ${qtyAB} ${offerAB} with ${b.name} for ${qtyBA} ${offerBA}.`;
+      b.thought = `Great barter with ${a.name}—got ${qtyAB} ${offerAB}.`;
       ctx.addChronicle(
         `${a.name} traded ${qtyAB} ${offerAB} with ${b.name} for ${qtyBA} ${offerBA}.`,
         'blessing'
       );
     } else if (offerAB) {
-      a.thought = `Shared ${qtyAB} ${offerAB} with ${b.name}—neighbors look out for each other.`;
+      setSpeech(a, `Here, take ${qtyAB} ${offerAB}—stay strong!`, 14);
+      setSpeech(b, `Thank you, ${a.name}! I won't forget this.`, 14);
+      a.thought = `Shared ${qtyAB} ${offerAB} with ${b.name}.`;
       b.thought = `${a.name} kindly shared ${qtyAB} ${offerAB} with me!`;
       ctx.addChronicle(`${a.name} shared ${qtyAB} ${offerAB} with ${b.name}.`, 'blessing');
     } else if (offerBA) {
+      setSpeech(b, `Take ${qtyBA} ${offerBA}, ${a.name}!`, 14);
+      setSpeech(a, `Appreciate it, ${b.name}!`, 14);
       b.thought = `Shared ${qtyBA} ${offerBA} with ${a.name}.`;
       a.thought = `${b.name} kindly shared ${qtyBA} ${offerBA} with me!`;
       ctx.addChronicle(`${b.name} shared ${qtyBA} ${offerBA} with ${a.name}.`, 'blessing');
@@ -500,17 +750,21 @@ function resolveSocialEncounter(a: SurvivorState, b: SurvivorState, ctx: AIWorld
     return true;
   }
 
-  // 3. Friendly neighborhood conversation!
-  const relGain = 18 + Math.floor(Math.random() * 10);
-  const nextRel = Math.min(100, curRel + relGain);
+  // 3. Friendly Valley Conversation (with trait-aware dialogue!)
+  const charBonus =
+    (hasTrait(a, 'charismatic') || hasTrait(b, 'charismatic') ? 8 : 0) +
+    (hasTrait(a, 'romantic') || hasTrait(b, 'romantic') ? 6 : 0) +
+    (hasTrait(a, 'kind_hearted') || hasTrait(b, 'kind_hearted') ? 5 : 0);
+  const relGain = 14 + charBonus + Math.floor(Math.random() * 8);
+  const nextRel = Math.min(100, curRelAB + relGain);
   a.relationships[b.id] = nextRel;
-  b.relationships[a.id] = Math.min(100, (b.relationships[a.id] ?? 0) + relGain);
-  a.needs.social = Math.min(100, a.needs.social + 34);
-  b.needs.social = Math.min(100, b.needs.social + 34);
+  b.relationships[a.id] = Math.min(100, curRelBA + relGain);
+  a.needs.social = Math.min(100, a.needs.social + 32);
+  b.needs.social = Math.min(100, b.needs.social + 32);
   a.needs.mood = Math.min(100, a.needs.mood + 9);
   b.needs.mood = Math.min(100, b.needs.mood + 9);
-  a.socialCooldown = 300;
-  b.socialCooldown = 300;
+  a.socialCooldown = 240;
+  b.socialCooldown = 240;
 
   a.action = 'socializing';
   b.action = 'socializing';
@@ -520,32 +774,267 @@ function resolveSocialEncounter(a: SurvivorState, b: SurvivorState, ctx: AIWorld
   a.targetZ = a.z;
   b.targetX = b.x;
   b.targetZ = b.z;
-  a.actionTimer = 22;
-  b.actionTimer = 22;
+  a.actionTimer = 20;
+  b.actionTimer = 20;
 
-  const closeBond = nextRel >= 55;
+  const closeBond = nextRel >= 52;
+  const chatPairs: [string, string][] =
+    a.partnerId === b.id
+      ? [[`Stay warm out here, ${b.name}.`, `Always, my love.`]]
+      : closeBond
+        ? [
+            [`I trust you with my life, ${b.name}.`, `We'll make this valley a real home.`],
+            [`Maybe we should share a cabin soon?`, `I'd like that a lot, ${a.name}.`],
+          ]
+        : [
+            [`Heard wolves near the ridge last night.`, `Good thing we're crafting spears.`],
+            [`If we dig a deeper mine pit we'll find iron!`, `Let's stock the workbench too.`],
+            [`How's the weather treating you, ${b.name}?`, `Could use a roaring fire and berries!`],
+          ];
+  const pair = chatPairs[Math.floor(Math.random() * chatPairs.length)];
+  setSpeech(a, pair[0], 14);
+  setSpeech(b, pair[1], 14);
+
   a.thought =
     a.partnerId === b.id
-      ? `Catching up with ${b.name}—always grateful to share this valley together.`
+      ? `Catching up with ${b.name}—grateful to share this valley together.`
       : closeBond
-        ? `Always wonderful seeing ${b.name}. Maybe we should build a home together.`
-        : `Had a pleasant chat with ${b.name} out in the valley.`;
+        ? `Growing very close with ${b.name}.`
+        : `Had a good talk with ${b.name} about surviving out here.`;
   b.thought =
     b.partnerId === a.id
-      ? `Checking in with ${a.name} about the homestead.`
+      ? `Checking in with ${a.name} about our home.`
       : closeBond
-        ? `Growing close with ${a.name} after our talks across the valley.`
-        : `Good to bump into ${a.name}—breaks up the quiet afternoon.`;
+        ? `Trusting ${a.name} more each day.`
+        : `Good talking with ${a.name}—teamwork keeps us alive.`;
 
-  if (curRel === 0) {
-    ctx.addChronicle(`${a.name} met ${b.name} in the valley and exchanged stories.`, 'neutral');
-  } else if (nextRel >= 55 && curRel < 55) {
+  if (curRelAB === 0) {
+    ctx.addChronicle(`${a.name} and ${b.name} talked and began planning how to survive.`, 'neutral');
+  } else if (nextRel >= 52 && curRelAB < 52) {
     ctx.addChronicle(`${a.name} and ${b.name} became close friends.`, 'blessing');
   }
   ctx.onSocialEncounter?.(a, b, 'chat');
-  void midX;
-  void midZ;
   return true;
+}
+
+/**
+ * Democratic autonomous Valley Leader Election.
+ * Residents vote based on friendship/hate relationships, charisma, and contribution.
+ */
+export function runValleyElection(
+  survivors: SurvivorState[],
+  addChronicle: (text: string, tone?: ChronicleEntry['tone']) => void,
+  onVoteFx?: (x: number, z: number) => void
+): SurvivorState | null {
+  const alive = survivors.filter((s) => s.alive);
+  if (alive.length < 3) return null;
+
+  const votes = new Map<string, number>();
+  for (const candidate of alive) {
+    votes.set(candidate.id, 0);
+  }
+
+  for (const voter of alive) {
+    let bestCandidate: SurvivorState | null = null;
+    let bestScore = -999;
+    for (const candidate of alive) {
+      if (candidate.id === voter.id) continue;
+      const rel = voter.relationships[candidate.id] ?? 0;
+      if (rel <= -30) continue; // Never vote for someone you hate
+      const score =
+        rel +
+        (hasTrait(candidate, 'charismatic') ? 28 : 0) +
+        (hasTrait(candidate, 'blind') ? 14 : 0) + // Council wisdom
+        (hasTrait(candidate, 'kind_hearted') ? 10 : 0) +
+        (hasTrait(candidate, 'hot_headed') ? -12 : 0) +
+        candidate.structuresBuilt * 6 +
+        Math.random() * 14;
+      if (score > bestScore) {
+        bestScore = score;
+        bestCandidate = candidate;
+      }
+    }
+    if (!bestCandidate) bestCandidate = alive[0];
+    votes.set(bestCandidate.id, (votes.get(bestCandidate.id) ?? 0) + 1);
+  }
+
+  let winner = alive[0];
+  let maxVotes = -1;
+  for (const candidate of alive) {
+    const v = votes.get(candidate.id) ?? 0;
+    if (v > maxVotes) {
+      maxVotes = v;
+      winner = candidate;
+    }
+  }
+
+  for (const s of survivors) {
+    if (s.id === winner.id) {
+      s.isLeader = true;
+      s.job = 'leader';
+      s.needs.mood = Math.min(100, s.needs.mood + 14);
+      setSpeech(s, `Thank you all! Let's organize roles and survive together!`, 18);
+      s.thought = `Elected Valley Leader (${maxVotes} votes)! I will assign roles so everyone thrives.`;
+    } else {
+      if (s.isLeader) {
+        s.isLeader = false;
+        s.job = recommendJobForTraits(s);
+      } else if (s.job === 'unassigned') {
+        // Assign initial recommended roles after council vote!
+        s.job = recommendJobForTraits(s);
+      }
+      if (s.alive) {
+        const relToWinner = s.relationships[winner.id] ?? 0;
+        if (relToWinner <= -35) {
+          setSpeech(s, `I didn't vote for ${winner.name}...`, 14);
+        } else {
+          setSpeech(s, `I'm with Leader ${winner.name}!`, 12);
+        }
+      }
+    }
+  }
+
+  addChronicle(
+    `Valley Vote: ${winner.name} was elected Leader (${maxVotes}/${alive.length} votes) and organized settler roles!`,
+    'milestone'
+  );
+  onVoteFx?.(winner.x, winner.z);
+  return winner;
+}
+
+/**
+ * Autonomous 3D wildlife ecosystem (deer, rabbits, wolves).
+ */
+export function stepWildlifeAI(
+  simDt: number,
+  visualDt: number,
+  wildlife: WildlifeEntity[],
+  survivors: SurvivorState[],
+  structures: WorldStructure[],
+  timeOfDay: number,
+  isOfflineCatchup: boolean
+) {
+  const isNight = isNightTime(timeOfDay);
+  const litFires = structures.filter(
+    (st) => st.kind === 'campfire' && st.buildProgress >= 1 && st.fuel > 5
+  );
+
+  for (const animal of wildlife) {
+    if (!animal.alive) continue;
+
+    // Check nearby humans
+    let nearestHuman: SurvivorState | null = null;
+    let nearestHumanDist = Infinity;
+    for (const s of survivors) {
+      if (!s.alive) continue;
+      const d = dist2D(animal.x, animal.z, s.x, s.z);
+      if (d < nearestHumanDist) {
+        nearestHumanDist = d;
+        nearestHuman = s;
+      }
+    }
+
+    // Prey flee from close humans or wolves; wolves avoid lit campfires and prowl at dusk/night
+    if (animal.kind === 'deer' || animal.kind === 'rabbit') {
+      const fleeRadius = animal.kind === 'deer' ? 6.2 : 4.6;
+      if (nearestHuman && nearestHumanDist < fleeRadius && animal.state !== 'fleeing') {
+        const dx = animal.x - nearestHuman.x || 1;
+        const dz = animal.z - nearestHuman.z || 1;
+        const len = Math.hypot(dx, dz) || 1;
+        const fx = animal.x + (dx / len) * 10;
+        const fz = animal.z + (dz / len) * 10;
+        if (Math.hypot(fx, fz) < PLAYABLE_RADIUS - 2 && isWalkable(fx, fz)) {
+          animal.state = 'fleeing';
+          animal.targetX = fx;
+          animal.targetZ = fz;
+          animal.stateTimer = 8;
+        }
+      }
+    } else if (animal.kind === 'wolf') {
+      // Wolves shy away from bright campfires
+      const nearLitFire = litFires.find((f) => dist2D(animal.x, animal.z, f.x, f.z) < 7.5);
+      if (nearLitFire) {
+        const dx = animal.x - nearLitFire.x || 1;
+        const dz = animal.z - nearLitFire.z || 1;
+        const len = Math.hypot(dx, dz) || 1;
+        animal.state = 'fleeing';
+        animal.targetX = animal.x + (dx / len) * 10;
+        animal.targetZ = animal.z + (dz / len) * 10;
+        animal.stateTimer = 10;
+      } else if (
+        isNight &&
+        nearestHuman &&
+        nearestHumanDist < 13 &&
+        nearestHumanDist > 3.2 &&
+        animal.state !== 'fleeing'
+      ) {
+        animal.state = 'stalking';
+        animal.targetX = nearestHuman.x;
+        animal.targetZ = nearestHuman.z;
+        animal.stateTimer = 6;
+      }
+    }
+
+    const dist = dist2D(animal.x, animal.z, animal.targetX, animal.targetZ);
+    if (dist > 0.7 && animal.state !== 'grazing') {
+      const speed =
+        animal.kind === 'rabbit'
+          ? animal.state === 'fleeing'
+            ? 4.6
+            : 2.0
+          : animal.kind === 'deer'
+            ? animal.state === 'fleeing'
+              ? 4.9
+              : 1.85
+            : animal.state === 'stalking'
+              ? 2.8
+              : animal.state === 'fleeing'
+                ? 4.4
+                : 2.1;
+
+      const step = Math.min(dist, speed * simDt);
+      const dx = (animal.targetX - animal.x) / dist;
+      const dz = (animal.targetZ - animal.z) / dist;
+      const nx = animal.x + dx * step;
+      const nz = animal.z + dz * step;
+      if (isOfflineCatchup || (isWalkable(nx, nz) && Math.hypot(nx, nz) < PLAYABLE_RADIUS - 1.5)) {
+        animal.x = nx;
+        animal.z = nz;
+      } else {
+        animal.state = 'grazing';
+        animal.stateTimer = 4;
+      }
+      const desiredFacing = Math.atan2(dx, dz);
+      let diff = desiredFacing - animal.facing;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      animal.facing += diff * Math.min(1, visualDt * 8);
+      animal.walkCycle += visualDt * speed * 3.4;
+    } else {
+      animal.stateTimer -= simDt;
+      if (animal.stateTimer <= 0) {
+        if (Math.random() < 0.45 && animal.kind !== 'wolf') {
+          animal.state = 'grazing';
+          animal.stateTimer = 8 + Math.random() * 14;
+        } else {
+          // Pick a fresh roaming point in the meadows/woods
+          for (let attempt = 0; attempt < 8; attempt++) {
+            const a = Math.random() * Math.PI * 2;
+            const r = animal.kind === 'wolf' ? 14 + Math.random() * 12 : 6 + Math.random() * 19;
+            const wx = Math.cos(a) * r;
+            const wz = Math.sin(a) * r;
+            if (isWalkable(wx, wz) && Math.hypot(wx, wz) < PLAYABLE_RADIUS - 2) {
+              animal.state = 'wandering';
+              animal.targetX = wx;
+              animal.targetZ = wz;
+              animal.stateTimer = 10 + Math.random() * 16;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 /**
@@ -563,6 +1052,17 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
   if (s.socialCooldown > 0) {
     s.socialCooldown = Math.max(0, s.socialCooldown - simDt);
   }
+  if (s.speechTimer > 0) {
+    s.speechTimer = Math.max(0, s.speechTimer - visualDt);
+    if (s.speechTimer <= 0) {
+      s.speechText = null;
+    }
+  }
+
+  const isBlind = hasTrait(s, 'blind');
+  const isOneLegged = hasTrait(s, 'one_legged');
+  const isFrail = hasTrait(s, 'frail');
+  const toolSpeedBonus = s.toolTier >= 2 ? 1.5 : s.toolTier === 1 ? 1.25 : 1.0;
 
   const hhStructures = getHouseholdStructures(ctx.structures, s.householdId);
 
@@ -581,55 +1081,69 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
   const bestHome = findBestHome(hhStructures);
   s.homeId = bestHome ? bestHome.id : null;
 
-  // Can warm by household campfire OR any neighbor's campfire within reach
+  // Can warm by household campfire OR any neighbor's lit campfire within reach
+  const householdCampfire = hhStructures.find(
+    (st) => st.kind === 'campfire' && st.buildProgress >= 1
+  );
   const activeCampfire =
-    hhStructures.find((st) => st.kind === 'campfire' && st.buildProgress >= 1 && st.fuel > 5) ||
+    (householdCampfire && householdCampfire.fuel > 5 ? householdCampfire : undefined) ||
     ctx.structures.find(
       (st) =>
         st.kind === 'campfire' &&
         st.buildProgress >= 1 &&
         st.fuel > 5 &&
-        dist2D(s.x, s.z, st.x, st.z) < 16
+        dist2D(s.x, s.z, st.x, st.z) < 26
     );
   const nearFire = activeCampfire
-    ? dist2D(s.x, s.z, activeCampfire.x, activeCampfire.z) < 4.8
+    ? dist2D(s.x, s.z, activeCampfire.x, activeCampfire.z) < 5.2
     : false;
   const insideShelter = bestHome
-    ? dist2D(s.x, s.z, bestHome.x, bestHome.z) < STRUCTURE_BLUEPRINTS[bestHome.kind].radius + 1.5
+    ? dist2D(s.x, s.z, bestHome.x, bestHome.z) < STRUCTURE_BLUEPRINTS[bestHome.kind].radius + 1.6
     : false;
 
   // =========================================================================
   // 1. REAL-TIME HUMAN PHYSIOLOGY (1:1 REAL SECONDS SCALE)
   // =========================================================================
-  const hungerPerSec = s.action === 'sleeping' ? 100 / 108000 : 100 / 54000;
+  const hungerPerSec = s.action === 'sleeping' ? 100 / 162000 : 100 / 86400;
   s.needs.hunger = Math.max(0, s.needs.hunger - hungerPerSec * simDt);
 
-  // Social/curiosity need decays gently so satisfied AIs eventually roam to meet neighbors
-  const socialDrainPerSec = s.partnerId ? 100 / 48000 : 100 / 26000;
-  if (s.action !== 'sleeping' && s.action !== 'socializing' && s.action !== 'trading') {
+  const socialDrainPerSec = s.partnerId ? 100 / 48000 : 100 / 24000;
+  if (
+    s.action !== 'sleeping' &&
+    s.action !== 'socializing' &&
+    s.action !== 'trading' &&
+    s.action !== 'arguing' &&
+    s.action !== 'voting'
+  ) {
     s.needs.social = Math.max(0, s.needs.social - socialDrainPerSec * simDt);
   }
 
-  // Warmth responds authentically to real local temperature (°C) & weather
-  let targetWarmth = 88;
+  // Warmth responds authentically to local temperature (°C), weather, cloak & traits
+  let targetWarmth = 90;
   if (ctx.temperatureC < 16) {
-    targetWarmth = Math.max(4, 88 - (16 - ctx.temperatureC) * 4.2);
+    targetWarmth = Math.max(16, 90 - (16 - ctx.temperatureC) * 2.6);
   }
-  if (ctx.weather === 'rain') targetWarmth -= 14;
-  if (ctx.weather === 'storm') targetWarmth -= 22;
-  if (ctx.weather === 'icy') targetWarmth -= 30;
-  if (ctx.weather === 'snow') targetWarmth -= 34;
+  if (ctx.weather === 'rain') targetWarmth -= 8;
+  if (ctx.weather === 'storm') targetWarmth -= 14;
+  if (ctx.weather === 'icy') targetWarmth -= 16;
+  if (ctx.weather === 'snow') targetWarmth -= 18;
+  if (s.toolVisual === 'torch') targetWarmth += 10;
+  if (s.hasFurCloak) targetWarmth += 18;
+  if (hasTrait(s, 'hearth_keeper')) targetWarmth += 12;
+  if (isFrail) targetWarmth -= 8;
+  targetWarmth = Math.max(6, targetWarmth);
 
   if (insideShelter) {
     const shelterBonus = bestHome ? STRUCTURE_BLUEPRINTS[bestHome.kind].shelterBonus : 35;
-    targetWarmth = Math.min(100, targetWarmth + shelterBonus * 0.8 + 25);
+    const minIndoorWarmth = shelterBonus >= 70 ? 76 : 56;
+    targetWarmth = Math.min(100, Math.max(minIndoorWarmth, targetWarmth + shelterBonus * 0.9 + 28));
   }
   if (nearFire) {
-    targetWarmth = Math.min(100, targetWarmth + 62);
+    targetWarmth = Math.min(100, Math.max(92, targetWarmth + 65));
   }
   targetWarmth = Math.max(0, Math.min(100, targetWarmth));
 
-  const warmthRate = targetWarmth > s.needs.warmth ? 0.14 : 0.032;
+  const warmthRate = targetWarmth > s.needs.warmth ? 0.22 : 0.011;
   const wDiff = targetWarmth - s.needs.warmth;
   s.needs.warmth += Math.sign(wDiff) * Math.min(Math.abs(wDiff), warmthRate * simDt);
   s.needs.warmth = Math.max(0, Math.min(100, s.needs.warmth));
@@ -643,23 +1157,33 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     s.action === 'praying' ||
     s.action === 'idle' ||
     s.action === 'socializing' ||
-    s.action === 'trading'
+    s.action === 'trading' ||
+    s.action === 'voting'
   ) {
     s.needs.energy = Math.min(100, s.needs.energy + (100 / 90000) * simDt);
   } else {
-    const isHeavyWork = s.action === 'chopping' || s.action === 'mining' || s.action === 'building';
-    const energyDrain = isHeavyWork ? 100 / 48000 : 100 / 64000;
+    const isHeavyWork =
+      s.action === 'chopping' ||
+      s.action === 'mining' ||
+      s.action === 'digging' ||
+      s.action === 'building' ||
+      s.action === 'hunting';
+    const frailPenalty = isFrail ? 1.25 : 1.0;
+    const energyDrain = (isHeavyWork ? 100 / 48000 : 100 / 64000) * frailPenalty;
     s.needs.energy = Math.max(0, s.needs.energy - energyDrain * simDt);
   }
 
   // Mood
+  const rivalCount = Object.values(s.relationships || {}).filter((v) => v <= -25).length;
   const moodTarget =
     s.needs.hunger * 0.28 +
     s.needs.warmth * 0.24 +
     s.needs.energy * 0.18 +
     s.needs.social * 0.14 +
     (bestHome ? 16 : 4) +
-    (s.partnerId ? 8 : 0) +
+    (s.partnerId ? 9 : 0) +
+    (s.isLeader ? 5 : 0) -
+    Math.min(12, rivalCount * 4) +
     (ctx.weather === 'clear'
       ? 8
       : ctx.weather === 'storm'
@@ -673,15 +1197,15 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
   // Health
   let deathCause: string | null = null;
   if (s.needs.hunger <= 0.1) {
-    s.needs.health -= (100 / 14400) * simDt;
+    s.needs.health -= (100 / 43200) * simDt;
     deathCause = 'starvation';
   }
   if (s.needs.warmth <= 1.0) {
-    s.needs.health -= (100 / 12600) * simDt;
+    s.needs.health -= (100 / 36000) * simDt;
     deathCause = deathCause || 'hypothermia';
   }
-  if (s.needs.hunger > 45 && s.needs.warmth > 35 && s.needs.health < 100) {
-    const healRate = s.action === 'sleeping' ? 100 / 18000 : 100 / 36000;
+  if (s.needs.hunger > 25 && s.needs.warmth > 20 && s.needs.health < 100) {
+    const healRate = s.action === 'sleeping' ? 100 / 10800 : 100 / 21600;
     s.needs.health = Math.min(100, s.needs.health + healRate * simDt);
   }
 
@@ -692,6 +1216,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     s.actionLabel = 'Perished';
     s.causeOfDeath = deathCause || 'the wrath of the heavens';
     s.thought = 'The valley grows quiet...';
+    s.speechText = null;
     s.toolVisual = 'none';
     s.carryVisual = 'none';
     ctx.onSurvivorDied(s, s.causeOfDeath);
@@ -700,25 +1225,72 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
 
   // Snack from carried food when hungry
   if (
-    s.needs.hunger < 45 &&
+    s.needs.hunger < 50 &&
     s.inventory.food > 0 &&
     s.action !== 'eating' &&
     s.action !== 'fleeing'
   ) {
     s.inventory.food -= 1;
-    s.needs.hunger = Math.min(100, s.needs.hunger + 38);
+    s.needs.hunger = Math.min(100, s.needs.hunger + 45);
     s.needs.mood = Math.min(100, s.needs.mood + 5);
     s.thought = 'Eating some gathered provisions to stay strong.';
   }
 
   // Carry visual
   if (s.inventory.wood >= 3 && s.action !== 'sleeping') s.carryVisual = 'wood';
-  else if (s.inventory.stone >= 2 && s.action !== 'sleeping') s.carryVisual = 'stone';
+  else if ((s.inventory.stone >= 2 || s.inventory.ore >= 2) && s.action !== 'sleeping')
+    s.carryVisual = 'stone';
   else if (s.inventory.food >= 2 && s.action !== 'sleeping') s.carryVisual = 'food';
   else s.carryVisual = 'none';
 
   // =========================================================================
-  // 1.5 ORGANIC NEIGHBORHOOD ENCOUNTERS (CHAT, BARTER, FAMILY)
+  // 1.4 WILDLIFE THREAT REACTION (WOLVES PROWLING NEAR CAMP)
+  // =========================================================================
+  if (
+    !ctx.isOfflineCatchup &&
+    ctx.wildlife &&
+    s.action !== 'sleeping' &&
+    s.action !== 'fleeing' &&
+    s.action !== 'hunting'
+  ) {
+    const nearWolf = ctx.wildlife.find(
+      (w) => w.alive && w.kind === 'wolf' && dist2D(s.x, s.z, w.x, w.z) < 7.0
+    );
+    if (nearWolf) {
+      const canFight =
+        !isBlind &&
+        !isFrail &&
+        (s.hasSpear ||
+          s.job === 'hunter' ||
+          hasTrait(s, 'hot_headed') ||
+          hasTrait(s, 'sharp_eyed'));
+      if (canFight) {
+        s.action = 'hunting';
+        s.actionLabel = 'Fending off wolf';
+        s.thought = 'A grey wolf is prowling too close—driving it off!';
+        setSpeech(s, s.hasSpear ? 'Back off, wolf!' : 'Get out of camp!', 10);
+        s.targetEntityId = nearWolf.id;
+        s.targetX = nearWolf.x;
+        s.targetZ = nearWolf.z;
+        s.actionTimer = 4.5;
+      } else {
+        const safeTarget = activeCampfire || bestHome;
+        const fx = safeTarget ? safeTarget.x : s.x + (s.x - nearWolf.x) * 1.6;
+        const fz = safeTarget ? safeTarget.z : s.z + (s.z - nearWolf.z) * 1.6;
+        s.action = 'fleeing';
+        s.actionLabel = 'Fleeing wolf';
+        s.thought = 'A wolf! Getting back to the campfire and shelter!';
+        setSpeech(s, 'Wolf! Watch out!', 9);
+        s.targetEntityId = null;
+        s.targetX = isWalkable(fx, fz) ? fx : s.homeX;
+        s.targetZ = isWalkable(fx, fz) ? fz : s.homeZ;
+        s.actionTimer = 10;
+      }
+    }
+  }
+
+  // =========================================================================
+  // 1.5 ORGANIC NEIGHBORHOOD ENCOUNTERS (CHAT, LOVE, RIVALRY, BARTER)
   // =========================================================================
   if (
     !ctx.isOfflineCatchup &&
@@ -727,7 +1299,10 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     s.action !== 'fleeing' &&
     s.action !== 'grieving' &&
     s.action !== 'socializing' &&
-    s.action !== 'trading'
+    s.action !== 'trading' &&
+    s.action !== 'arguing' &&
+    s.action !== 'voting' &&
+    s.action !== 'hunting'
   ) {
     for (const other of ctx.allSurvivors) {
       if (other.id === s.id || !other.alive || other.socialCooldown > 0) continue;
@@ -735,11 +1310,14 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
         other.action === 'sleeping' ||
         other.action === 'fleeing' ||
         other.action === 'socializing' ||
-        other.action === 'trading'
+        other.action === 'trading' ||
+        other.action === 'arguing' ||
+        other.action === 'voting' ||
+        other.action === 'hunting'
       ) {
         continue;
       }
-      if (dist2D(s.x, s.z, other.x, other.z) < 3.1) {
+      if (dist2D(s.x, s.z, other.x, other.z) < 3.2) {
         resolveSocialEncounter(s, other, ctx);
         return;
       }
@@ -751,7 +1329,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     !ctx.isOfflineCatchup &&
     s.partnerId &&
     ctx.onWelcomeFamilyMember &&
-    ctx.allSurvivors.filter((a) => a.alive).length < 10 &&
+    ctx.allSurvivors.filter((a) => a.alive).length < 18 &&
     bestHome &&
     (bestHome.kind === 'cabin' || bestHome.kind === 'cottage' || bestHome.kind === 'grandhall') &&
     s.needs.hunger > 55 &&
@@ -765,13 +1343,13 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     }
   }
 
-  // If currently walking to visit another AI, keep target updated toward them
+  // Track moving peer while walking over to talk/confront
   if (s.action === 'socializing' && s.targetEntityId) {
     const peer = ctx.allSurvivors.find((o) => o.id === s.targetEntityId && o.alive);
     if (peer) {
       s.targetX = peer.x;
       s.targetZ = peer.z;
-      if (dist2D(s.x, s.z, peer.x, peer.z) < 3.1) {
+      if (dist2D(s.x, s.z, peer.x, peer.z) < 3.2) {
         s.targetEntityId = null;
         if (s.socialCooldown <= 0 && peer.socialCooldown <= 0) {
           resolveSocialEncounter(s, peer, ctx);
@@ -788,37 +1366,64 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     }
   }
 
+  // Track moving wildlife during hunting
+  if (s.action === 'hunting' && s.targetEntityId && ctx.wildlife) {
+    const prey = ctx.wildlife.find((w) => w.id === s.targetEntityId && w.alive);
+    if (!prey || dist2D(s.x, s.z, prey.x, prey.z) > 28) {
+      s.action = 'idle';
+      s.targetEntityId = null;
+      s.decisionCooldown = 0.5;
+    } else {
+      s.targetX = prey.x;
+      s.targetZ = prey.z;
+    }
+  }
+
   // =========================================================================
   // 2. NATURAL WALKING MOVEMENT TOWARD TARGET
   // =========================================================================
   const distToTarget = dist2D(s.x, s.z, s.targetX, s.targetZ);
   const arrivalRadius =
-    s.action === 'building' || s.action === 'repairing'
+    s.action === 'building' || s.action === 'repairing' || s.action === 'digging'
       ? 2.35
-      : s.action === 'chopping' ||
-          s.action === 'mining' ||
-          s.action === 'foraging' ||
-          s.action === 'gathering_crate'
-        ? 1.55
-        : s.action === 'warming'
-          ? 2.1
-          : s.action === 'sleeping'
-            ? 1.4
-            : s.action === 'socializing'
-              ? 2.4
-              : 0.9;
+      : s.action === 'crafting'
+        ? 1.9
+        : s.action === 'hunting'
+          ? s.hasSpear
+            ? 2.4
+            : 1.75
+          : s.action === 'chopping' ||
+              s.action === 'mining' ||
+              s.action === 'foraging' ||
+              s.action === 'gathering_crate'
+            ? 1.55
+            : s.action === 'warming'
+              ? 2.1
+              : s.action === 'sleeping'
+                ? 1.4
+                : s.action === 'socializing'
+                  ? 2.4
+                  : 0.9;
 
   if (distToTarget > arrivalRadius) {
-    const baseSpeed =
+    let baseSpeed =
       s.action === 'fleeing'
         ? 5.2
-        : s.needs.energy < 15
-          ? 1.9
-          : ctx.iceCover > 0.45
-            ? 2.2
-            : ctx.snowCover > 0.5
-              ? 2.6
-              : 3.3;
+        : s.action === 'hunting'
+          ? 3.85
+          : s.needs.energy < 15
+            ? 1.9
+            : ctx.iceCover > 0.45
+              ? 2.2
+              : ctx.snowCover > 0.5
+                ? 2.6
+                : 3.3;
+
+    // Trait & mobility-aid speed modifiers
+    if (isOneLegged) baseSpeed *= s.hasMobilityAid ? 0.78 : 0.58;
+    if (isBlind) baseSpeed *= s.hasMobilityAid ? 0.84 : 0.7;
+    if (isFrail) baseSpeed *= 0.88;
+    if (hasTrait(s, 'sharp_eyed')) baseSpeed *= 1.08;
 
     const step = Math.min(distToTarget, baseSpeed * simDt);
     const dx = (s.targetX - s.x) / distToTarget;
@@ -852,7 +1457,13 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     s.facing += angleDiff * Math.min(1, visualDt * 10);
     s.walkCycle += visualDt * baseSpeed * 3.1;
 
-    s.toolVisual = isNightTime(ctx.timeOfDay) ? 'torch' : 'none';
+    if (s.action === 'hunting' && s.hasSpear) {
+      s.toolVisual = 'spear';
+    } else if ((isBlind || isOneLegged) && s.hasMobilityAid) {
+      s.toolVisual = 'cane';
+    } else {
+      s.toolVisual = isNightTime(ctx.timeOfDay) ? 'torch' : 'none';
+    }
 
     if (s.action === 'fleeing') {
       s.actionTimer -= simDt;
@@ -867,8 +1478,13 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
   // =========================================================================
   // 3. EXECUTING CURRENT ARRIVED ACTION
   // =========================================================================
-  if (s.action === 'socializing' || s.action === 'trading') {
-    s.toolVisual = 'none';
+  if (
+    s.action === 'socializing' ||
+    s.action === 'trading' ||
+    s.action === 'arguing' ||
+    s.action === 'voting'
+  ) {
+    s.toolVisual = (isBlind || isOneLegged) && s.hasMobilityAid ? 'cane' : 'none';
     s.actionTimer -= simDt;
     if (s.actionTimer <= 0) {
       s.action = 'idle';
@@ -896,6 +1512,192 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     return;
   }
 
+  if (s.action === 'hunting') {
+    const prey = ctx.wildlife?.find((w) => w.id === s.targetEntityId && w.alive);
+    if (!prey) {
+      s.action = 'idle';
+      s.targetEntityId = null;
+      s.decisionCooldown = 0.5;
+      return;
+    }
+    s.toolVisual = s.hasSpear ? 'spear' : 'axe';
+    const prevPhase = Math.floor(s.workSwingPhase / Math.PI);
+    s.workSwingPhase += visualDt * 8.2;
+    if (!ctx.isOfflineCatchup && Math.floor(s.workSwingPhase / Math.PI) > prevPhase) {
+      ctx.onActionSound('chop');
+    }
+    const huntPower =
+      (s.hasSpear ? 24 : 13) *
+      (hasTrait(s, 'sharp_eyed') ? 1.35 : 1.0) *
+      (s.job === 'hunter' ? 1.2 : 1.0);
+    prey.hp -= huntPower * simDt;
+
+    // A cornered wolf can scratch an unarmed hunter
+    if (prey.kind === 'wolf' && !s.hasSpear && Math.random() < simDt * 0.45) {
+      s.needs.health = Math.max(12, s.needs.health - 5);
+      s.hitFlash = 0.7;
+    }
+
+    if (prey.hp <= 0) {
+      prey.alive = false;
+      prey.hp = 0;
+      const meatYield = prey.kind === 'deer' ? 5 : prey.kind === 'rabbit' ? 3 : 2;
+      const hideYield = prey.kind === 'rabbit' ? 1 : 2;
+      s.inventory.food += meatYield;
+      s.inventory.hide += hideYield;
+      s.skills.foraging += 0.22;
+      s.needs.mood = Math.min(100, s.needs.mood + 10);
+      const label =
+        prey.kind === 'deer' ? 'deer' : prey.kind === 'wolf' ? 'wolf' : 'wild rabbit';
+      s.thought = `Brought down a ${label} (+${meatYield} food, +${hideYield} hide).`;
+      setSpeech(
+        s,
+        prey.kind === 'wolf'
+          ? 'Drove off the wolf! Camp is safe.'
+          : `Fresh ${label} meat for the camp!`,
+        14
+      );
+      ctx.addChronicle(
+        `${s.name} hunted a ${label} (+${meatYield} food, +${hideYield} hide).`,
+        prey.kind === 'wolf' ? 'milestone' : 'neutral'
+      );
+      s.action = 'idle';
+      s.targetEntityId = null;
+      s.decisionCooldown = 0.8;
+    }
+    return;
+  }
+
+  if (s.action === 'digging') {
+    const pit = ctx.structures.find(
+      (st) => st.id === s.targetEntityId && st.kind === 'minepit' && st.buildProgress >= 1
+    );
+    if (!pit) {
+      s.action = 'idle';
+      s.decisionCooldown = 0.4;
+      return;
+    }
+    s.toolVisual = 'shovel';
+    const prevPhase = Math.floor(s.workSwingPhase / Math.PI);
+    s.workSwingPhase += visualDt * 6.8;
+    if (!ctx.isOfflineCatchup && Math.floor(s.workSwingPhase / Math.PI) > prevPhase) {
+      ctx.onActionSound('mine');
+    }
+    const mineMod =
+      (1 + (s.skills.masonry - 1) * 0.14) *
+      toolSpeedBonus *
+      (hasTrait(s, 'iron_miner') ? 1.45 : 1.0) *
+      (isFrail ? 0.82 : 1.0);
+    s.actionTimer -= simDt * mineMod;
+    if (s.actionTimer <= 0) {
+      const oreGain = hasTrait(s, 'iron_miner') || s.toolTier >= 1 ? 2 : 1;
+      s.inventory.stone += 2;
+      s.inventory.ore += oreGain;
+      s.skills.masonry += 0.2;
+      s.thought = `Dug deeper in the Mine Pit (+2 stone, +${oreGain} iron ore).`;
+      if (Math.random() < 0.4) {
+        setSpeech(s, `Struck an iron vein! (+${oreGain} ore)`, 12);
+      }
+      s.action = 'idle';
+      s.targetEntityId = null;
+      s.decisionCooldown = 0.6;
+    }
+    return;
+  }
+
+  if (s.action === 'crafting') {
+    const bench = ctx.structures.find(
+      (st) => st.id === s.targetEntityId && st.kind === 'workbench' && st.buildProgress >= 1
+    );
+    if (!bench) {
+      s.action = 'idle';
+      s.decisionCooldown = 0.4;
+      return;
+    }
+    s.toolVisual = 'hammer';
+    const prevPhase = Math.floor(s.workSwingPhase / Math.PI);
+    s.workSwingPhase += visualDt * 7.4;
+    if (!ctx.isOfflineCatchup && Math.floor(s.workSwingPhase / Math.PI) > prevPhase) {
+      ctx.onActionSound('build');
+    }
+    const craftMod =
+      (1 + (s.skills.architecture - 1) * 0.12) *
+      (hasTrait(s, 'master_builder') ? 1.35 : 1.0);
+    s.actionTimer -= simDt * craftMod;
+    if (s.actionTimer <= 0) {
+      // Check what to craft at the Workbench
+      const needyAlly = ctx.allSurvivors.find(
+        (o) =>
+          o.id !== s.id &&
+          o.alive &&
+          !o.hasMobilityAid &&
+          (hasTrait(o, 'blind') || hasTrait(o, 'one_legged')) &&
+          (s.relationships[o.id] ?? 0) > -20
+      );
+
+      if ((isBlind || isOneLegged) && !s.hasMobilityAid && s.inventory.wood >= 2) {
+        s.inventory.wood -= 2;
+        s.hasMobilityAid = true;
+        s.needs.mood = Math.min(100, s.needs.mood + 16);
+        const item = isOneLegged ? 'wooden crutch' : 'walking cane';
+        s.thought = `Carved myself a sturdy ${item}. Getting around will be much easier!`;
+        setSpeech(s, `Carved a ${item}!`, 14);
+        ctx.addChronicle(`${s.name} crafted a ${item} at the Workbench.`, 'milestone');
+      } else if (needyAlly && s.inventory.wood >= 2) {
+        s.inventory.wood -= 2;
+        needyAlly.hasMobilityAid = true;
+        needyAlly.needs.mood = Math.min(100, needyAlly.needs.mood + 20);
+        s.relationships[needyAlly.id] = Math.min(100, (s.relationships[needyAlly.id] ?? 0) + 22);
+        needyAlly.relationships[s.id] = Math.min(100, (needyAlly.relationships[s.id] ?? 0) + 26);
+        const item = hasTrait(needyAlly, 'one_legged') ? 'crutch' : 'walking cane';
+        s.thought = `Crafted a ${item} for ${needyAlly.name}. We survive together.`;
+        setSpeech(s, `Made a ${item} for ${needyAlly.name}!`, 15);
+        setSpeech(needyAlly, `Thank you, ${s.name}!`, 14);
+        ctx.addChronicle(
+          `${s.name} crafted a ${item} for ${needyAlly.name} at the Workbench!`,
+          'blessing'
+        );
+      } else if (s.toolTier < 1 && s.inventory.wood >= 2 && s.inventory.stone >= 2) {
+        s.inventory.wood -= 2;
+        s.inventory.stone -= 2;
+        s.toolTier = 1;
+        s.needs.mood = Math.min(100, s.needs.mood + 10);
+        s.thought = 'Crafted sharp Stone Tools—chopping and digging will fly now.';
+        setSpeech(s, 'Crafted Stone Tools!', 12);
+        ctx.addChronicle(`${s.name} crafted Stone Tools at the Workbench.`, 'milestone');
+      } else if (!s.hasSpear && !isBlind && s.inventory.wood >= 2 && s.inventory.stone >= 1) {
+        s.inventory.wood -= 2;
+        s.inventory.stone -= 1;
+        s.hasSpear = true;
+        s.thought = 'Bound a flint-tipped Hunting Spear for hunting and keeping wolves away.';
+        setSpeech(s, 'Crafted a Hunting Spear!', 12);
+        ctx.addChronicle(`${s.name} crafted a Hunting Spear at the Workbench.`, 'neutral');
+      } else if (!s.hasFurCloak && s.inventory.hide >= 2) {
+        s.inventory.hide -= 2;
+        s.hasFurCloak = true;
+        s.needs.mood = Math.min(100, s.needs.mood + 14);
+        s.thought = 'Stitched a warm Fur Cloak from valley hides. Freezing nights will not stop me.';
+        setSpeech(s, 'Stitched a warm Fur Cloak!', 13);
+        ctx.addChronicle(`${s.name} stitched a Warm Fur Cloak at the Workbench.`, 'milestone');
+      } else if (s.toolTier < 2 && s.inventory.wood >= 2 && s.inventory.ore >= 2) {
+        s.inventory.wood -= 2;
+        s.inventory.ore -= 2;
+        s.toolTier = 2;
+        s.needs.mood = Math.min(100, s.needs.mood + 15);
+        s.thought = 'Forged heavy Iron Tools from mined ore!';
+        setSpeech(s, 'Forged Iron Tools!', 14);
+        ctx.addChronicle(`${s.name} forged Iron Tools at the Workbench!`, 'milestone');
+      }
+      if (!ctx.isOfflineCatchup) {
+        ctx.onActionSound('complete');
+      }
+      s.action = 'idle';
+      s.targetEntityId = null;
+      s.decisionCooldown = 0.7;
+    }
+    return;
+  }
+
   if (s.action === 'foraging') {
     const res = ctx.resources.find((r) => r.id === s.targetEntityId && r.amount > 0);
     if (!res) {
@@ -905,17 +1707,21 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     }
     s.toolVisual = 'none';
     s.workSwingPhase += visualDt * 6.5;
-    s.actionTimer -= simDt * (1 + (s.skills.foraging - 1) * 0.12);
+    const forageMod =
+      (1 + (s.skills.foraging - 1) * 0.12) *
+      (hasTrait(s, 'green_thumb') ? 1.45 : 1.0) *
+      (isBlind && !s.hasMobilityAid ? 0.82 : 1.0);
+    s.actionTimer -= simDt * forageMod;
     if (s.actionTimer <= 0) {
-      const gained = Math.min(res.amount, 2);
+      const gained = Math.min(res.amount, hasTrait(s, 'green_thumb') ? 4 : 3);
       res.amount -= gained;
       res.shakeTimer = 0.35;
       s.inventory.food += gained;
       s.skills.foraging += 0.14;
       ctx.onResourceHarvested(res, false);
-      if (s.needs.hunger < 74 && s.inventory.food > 0) {
+      if (s.needs.hunger < 78 && s.inventory.food > 0) {
         s.inventory.food -= 1;
-        s.needs.hunger = Math.min(100, s.needs.hunger + 38);
+        s.needs.hunger = Math.min(100, s.needs.hunger + 45);
       }
       s.action = 'idle';
       s.decisionCooldown = 0.6;
@@ -936,15 +1742,17 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       s.inventory.wood += 6;
       s.inventory.stone += 4;
       s.inventory.food += 4;
+      s.inventory.ore += 1;
       s.needs.mood = Math.min(100, s.needs.mood + 18);
       s.blessingsReceived += 1;
       res.amount = 0;
       ctx.onResourceHarvested(res, true);
       ctx.addChronicle(
-        `${s.name} unpacked a divine supply crate (+6 wood, +4 stone, +4 food).`,
+        `${s.name} unpacked a divine supply crate (+6 wood, +4 stone, +4 food, +1 ore).`,
         'blessing'
       );
       s.thought = 'Provisions from above! This will save hours of hauling.';
+      setSpeech(s, 'Supply crate from the sky!', 13);
       s.action = 'idle';
       s.decisionCooldown = 0.5;
     }
@@ -965,9 +1773,13 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       res.shakeTimer = 0.24;
       ctx.onActionSound('chop');
     }
-    s.actionTimer -= simDt * (1 + (s.skills.woodcutting - 1) * 0.14);
+    const chopMod =
+      (1 + (s.skills.woodcutting - 1) * 0.14) *
+      toolSpeedBonus *
+      (isFrail ? 0.84 : 1.0);
+    s.actionTimer -= simDt * chopMod;
     if (s.actionTimer <= 0) {
-      const gained = Math.min(res.amount, 3);
+      const gained = Math.min(res.amount, s.toolTier >= 2 ? 4 : 3);
       res.amount -= gained;
       s.inventory.wood += gained;
       s.skills.woodcutting += 0.16;
@@ -993,11 +1805,19 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       res.shakeTimer = 0.22;
       ctx.onActionSound('mine');
     }
-    s.actionTimer -= simDt * (1 + (s.skills.masonry - 1) * 0.14);
+    const mineMod =
+      (1 + (s.skills.masonry - 1) * 0.14) *
+      toolSpeedBonus *
+      (hasTrait(s, 'iron_miner') ? 1.4 : 1.0) *
+      (isFrail ? 0.84 : 1.0);
+    s.actionTimer -= simDt * mineMod;
     if (s.actionTimer <= 0) {
       const gained = Math.min(res.amount, 2);
       res.amount -= gained;
       s.inventory.stone += gained;
+      if (hasTrait(s, 'iron_miner') || Math.random() < 0.35) {
+        s.inventory.ore += 1;
+      }
       s.skills.masonry += 0.16;
       const depleted = res.amount <= 0;
       ctx.onResourceHarvested(res, depleted);
@@ -1018,11 +1838,11 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     }
     s.toolVisual = 'none';
     s.workSwingPhase += visualDt * 5.5;
-    s.actionTimer -= simDt;
+    s.actionTimer -= simDt * (hasTrait(s, 'green_thumb') ? 1.4 : 1.0);
     if (s.actionTimer <= 0) {
       if (garden.cropGrowth >= 0.95) {
         garden.cropGrowth = 0.12;
-        s.inventory.food += 5;
+        s.inventory.food += hasTrait(s, 'green_thumb') ? 7 : 5;
         s.skills.foraging += 0.2;
         s.thought = 'Harvested fresh produce from the garden plot.';
         ctx.addChronicle(`${s.name} harvested crops from the Berry Garden.`, 'neutral');
@@ -1077,7 +1897,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     }
 
     const bp = STRUCTURE_BLUEPRINTS[st.kind];
-    const durationSec = Math.max(120, bp.buildDurationSec);
+    const durationSec = Math.max(90, bp.buildDurationSec);
     const weatherMod =
       ctx.weather === 'storm'
         ? 0.65
@@ -1086,7 +1906,10 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
           : ctx.weather === 'rain'
             ? 0.88
             : 1.0;
-    const skillMod = 1 + (s.skills.architecture - 1) * 0.08;
+    const skillMod =
+      (1 + (s.skills.architecture - 1) * 0.08) *
+      toolSpeedBonus *
+      (hasTrait(s, 'master_builder') ? 1.4 : 1.0);
     const progressPerSec = (1 / durationSec) * skillMod * weatherMod;
 
     st.buildProgress = Math.min(1, st.buildProgress + progressPerSec * simDt);
@@ -1105,6 +1928,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       s.skills.architecture += 0.4;
       s.needs.mood = Math.min(100, s.needs.mood + 16);
       s.thought = `At last—the ${bp.name} is finished!`;
+      setSpeech(s, `Finished the ${bp.name}!`, 14);
       ctx.onStructureCompleted(st);
       if (!ctx.isOfflineCatchup) {
         ctx.onActionSound('complete');
@@ -1124,7 +1948,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     }
     s.toolVisual = 'hammer';
     s.workSwingPhase += visualDt * 7.6;
-    st.hp = Math.min(st.maxHp, st.hp + 0.16 * simDt);
+    st.hp = Math.min(st.maxHp, st.hp + 0.18 * toolSpeedBonus * simDt);
     if (st.hp >= st.maxHp) {
       s.thought = `Finished patching the ${STRUCTURE_BLUEPRINTS[st.kind].name}. Solid once more.`;
       s.action = 'idle';
@@ -1136,12 +1960,18 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
   if (s.action === 'warming') {
     const fire = ctx.structures.find((st) => st.id === s.targetEntityId);
     s.toolVisual = 'none';
-    if (fire && fire.fuel < 75 && s.inventory.wood > 0) {
+    if (fire && fire.fuel < 85 && s.inventory.wood > 0) {
       s.inventory.wood -= 1;
-      fire.fuel = Math.min(100, fire.fuel + 55);
+      fire.fuel = Math.min(100, fire.fuel + 65);
     }
     s.actionTimer -= simDt;
-    if (s.needs.warmth > 85 || s.actionTimer <= 0 || !fire || fire.fuel <= 5) {
+    const fireUsable = Boolean(fire && fire.fuel > 5);
+    if (
+      s.needs.warmth > 88 ||
+      s.actionTimer <= 0 ||
+      !fire ||
+      (!fireUsable && s.inventory.wood <= 0)
+    ) {
       s.action = 'idle';
       s.decisionCooldown = 0.5;
     }
@@ -1151,11 +1981,13 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
   if (s.action === 'sleeping') {
     s.toolVisual = 'none';
     const awakeTime = !isNightTime(ctx.timeOfDay) && s.needs.energy > 68;
-    if (s.needs.energy >= 96 || awakeTime || s.needs.hunger < 18) {
+    const freezingOutdoors = !insideShelter && s.needs.warmth < 25;
+    if (s.needs.energy >= 96 || awakeTime || s.needs.hunger < 22 || freezingOutdoors) {
       s.action = 'idle';
       s.decisionCooldown = 0.5;
-      s.thought =
-        ctx.temperatureC <= 1
+      s.thought = freezingOutdoors
+        ? `Too cold sleeping out in the open (${ctx.temperatureC}°C)—I need fire or shelter!`
+        : ctx.temperatureC <= 1
           ? `Waking up to ${ctx.temperatureC}°C frost. Better check the hearth first.`
           : 'Rested and ready for the hours ahead.';
     }
@@ -1174,7 +2006,12 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
   }
 
   if (s.action === 'wandering') {
-    s.toolVisual = isNightTime(ctx.timeOfDay) ? 'torch' : 'none';
+    s.toolVisual =
+      (isBlind || isOneLegged) && s.hasMobilityAid
+        ? 'cane'
+        : isNightTime(ctx.timeOfDay)
+          ? 'torch'
+          : 'none';
     s.actionTimer -= simDt;
     if (s.actionTimer <= 0) {
       s.action = 'idle';
@@ -1191,10 +2028,16 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
   s.decisionCooldown = 1.2;
 
   // Priority 1: Critical Hunger
-  if (s.needs.hunger < 50 || (s.inventory.food < 2 && s.needs.hunger < 76)) {
-    const ripeGarden = hhStructures.find(
-      (st) => st.kind === 'garden' && st.buildProgress >= 1 && st.cropGrowth >= 0.92
-    );
+  if (s.needs.hunger < 55 || (s.inventory.food < 2 && s.needs.hunger < 78)) {
+    const ripeGarden =
+      hhStructures.find(
+        (st) => st.kind === 'garden' && st.buildProgress >= 1 && st.cropGrowth >= 0.92
+      ) ||
+      (s.needs.hunger < 30
+        ? ctx.structures.find(
+            (st) => st.kind === 'garden' && st.buildProgress >= 1 && st.cropGrowth >= 0.92
+          )
+        : undefined);
     if (ripeGarden) {
       s.action = 'farming';
       s.actionLabel = 'Harvesting garden';
@@ -1206,7 +2049,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       return;
     }
     const crate = findNearestResource(s, ctx.resources, (r) => r.kind === 'crate' && r.amount > 0);
-    if (crate && dist2D(s.x, s.z, crate.x, crate.z) < 20) {
+    if (crate && (dist2D(s.x, s.z, crate.x, crate.z) < 22 || s.needs.hunger < 30)) {
       s.action = 'gathering_crate';
       s.actionLabel = 'Opening supply crate';
       s.thought = 'A gift crate! Maybe there is food inside.';
@@ -1233,7 +2076,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
   }
 
   // Priority 2: Freezing / Warmth
-  if (s.needs.warmth < 44) {
+  if (s.needs.warmth < 46) {
     if (activeCampfire) {
       s.action = 'warming';
       s.actionLabel = 'Warming by campfire';
@@ -1246,8 +2089,35 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       s.targetEntityId = activeCampfire.id;
       s.targetX = activeCampfire.x;
       s.targetZ = activeCampfire.z;
-      s.actionTimer = 420;
+      s.actionTimer = 360;
       return;
+    }
+    if (householdCampfire) {
+      if (s.inventory.wood > 0) {
+        s.action = 'warming';
+        s.actionLabel = 'Relighting campfire';
+        s.thought = 'Our campfire died down—heading back with timber to relight the hearth.';
+        s.targetEntityId = householdCampfire.id;
+        s.targetX = householdCampfire.x;
+        s.targetZ = householdCampfire.z;
+        s.actionTimer = 360;
+        return;
+      }
+      const tree = findNearestResource(
+        s,
+        ctx.resources,
+        (r) => (r.kind === 'pine' || r.kind === 'oak') && r.amount > 0
+      );
+      if (tree) {
+        s.action = 'chopping';
+        s.actionLabel = 'Gathering firewood';
+        s.thought = 'The campfire went out—chopping firewood to get the hearth roaring again!';
+        s.targetEntityId = tree.id;
+        s.targetX = tree.x;
+        s.targetZ = tree.z;
+        s.actionTimer = 46;
+        return;
+      }
     }
     if (bestHome) {
       s.action = 'sleeping';
@@ -1306,19 +2176,80 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     return;
   }
 
-  // Priority 5: Refuel dying household campfire
+  // Priority 4.5: Craft tools, spears, fur cloaks, or mobility aids at a completed Workbench
+  const workbench =
+    hhStructures.find((st) => st.kind === 'workbench' && st.buildProgress >= 1) ||
+    ctx.structures.find(
+      (st) =>
+        st.kind === 'workbench' &&
+        st.buildProgress >= 1 &&
+        dist2D(s.x, s.z, st.x, st.z) < 24
+    );
+  if (workbench) {
+    const needyAlly = ctx.allSurvivors.find(
+      (o) =>
+        o.id !== s.id &&
+        o.alive &&
+        !o.hasMobilityAid &&
+        (hasTrait(o, 'blind') || hasTrait(o, 'one_legged')) &&
+        (s.relationships[o.id] ?? 0) > -20
+    );
+    const canCraftAid = ((isBlind || isOneLegged) && !s.hasMobilityAid || Boolean(needyAlly)) && s.inventory.wood >= 2;
+    const canCraftStoneTools = s.toolTier < 1 && s.inventory.wood >= 2 && s.inventory.stone >= 2;
+    const canCraftSpear = !s.hasSpear && !isBlind && s.inventory.wood >= 2 && s.inventory.stone >= 1;
+    const canCraftCloak = !s.hasFurCloak && s.inventory.hide >= 2;
+    const canCraftIronTools = s.toolTier < 2 && s.inventory.wood >= 2 && s.inventory.ore >= 2;
+
+    if (canCraftAid || canCraftStoneTools || canCraftSpear || canCraftCloak || canCraftIronTools) {
+      s.action = 'crafting';
+      s.actionLabel = canCraftAid
+        ? 'Carving mobility aid'
+        : canCraftIronTools
+          ? 'Forging iron tools'
+          : canCraftCloak
+            ? 'Stitching fur cloak'
+            : canCraftSpear
+              ? 'Crafting hunting spear'
+              : 'Crafting stone tools';
+      s.thought = `Using the Workbench: ${s.actionLabel.toLowerCase()}.`;
+      s.targetEntityId = workbench.id;
+      s.targetX = workbench.x;
+      s.targetZ = workbench.z;
+      s.actionTimer = 32;
+      return;
+    }
+  }
+
+  // Priority 5: Refuel or gather firewood for dying/extinguished household campfire
   const dyingFire = hhStructures.find(
-    (st) => st.kind === 'campfire' && st.buildProgress >= 1 && st.fuel < 28
+    (st) => st.kind === 'campfire' && st.buildProgress >= 1 && st.fuel < 35
   );
-  if (dyingFire && s.inventory.wood > 0) {
-    s.action = 'warming';
-    s.actionLabel = 'Stoking the campfire';
-    s.thought = 'Feeding fresh timber to the fire before it dies out.';
-    s.targetEntityId = dyingFire.id;
-    s.targetX = dyingFire.x;
-    s.targetZ = dyingFire.z;
-    s.actionTimer = 45;
-    return;
+  if (dyingFire) {
+    if (s.inventory.wood > 0) {
+      s.action = 'warming';
+      s.actionLabel = dyingFire.fuel <= 5 ? 'Relighting campfire' : 'Stoking the campfire';
+      s.thought = 'Feeding fresh timber to the hearth to keep it burning strong.';
+      s.targetEntityId = dyingFire.id;
+      s.targetX = dyingFire.x;
+      s.targetZ = dyingFire.z;
+      s.actionTimer = 60;
+      return;
+    }
+    const tree = findNearestResource(
+      s,
+      ctx.resources,
+      (r) => (r.kind === 'pine' || r.kind === 'oak') && r.amount > 0
+    );
+    if (tree) {
+      s.action = 'chopping';
+      s.actionLabel = 'Gathering firewood';
+      s.thought = 'Our hearth is running low—chopping firewood to keep it lit.';
+      s.targetEntityId = tree.id;
+      s.targetX = tree.x;
+      s.targetZ = tree.z;
+      s.actionTimer = 48;
+      return;
+    }
   }
 
   // Priority 6: Repair damaged household structure
@@ -1350,34 +2281,106 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     return;
   }
 
-  // Priority 7.5: Bored / Curious -> Wander over to meet a neighbor, chat, or barter!
+  // Priority 7.2: Wildlife Hunting (Hunters, Sharp-Eyed, or residents needing meat/hides)
+  const canHunt = !isBlind && !isFrail && (!isOneLegged || s.hasSpear);
   if (
-    s.needs.social < 56 &&
+    canHunt &&
+    ctx.wildlife &&
+    (s.job === 'hunter' ||
+      hasTrait(s, 'sharp_eyed') ||
+      (!s.hasFurCloak && s.inventory.hide < 2) ||
+      s.inventory.food < 3) &&
+    s.inventory.food < 10
+  ) {
+    let bestPrey: WildlifeEntity | null = null;
+    let bestDist = 24;
+    for (const w of ctx.wildlife) {
+      if (!w.alive) continue;
+      if (w.kind === 'wolf' && !s.hasSpear) continue;
+      const d = dist2D(s.x, s.z, w.x, w.z);
+      if (d < bestDist) {
+        bestDist = d;
+        bestPrey = w;
+      }
+    }
+    if (bestPrey) {
+      s.action = 'hunting';
+      s.actionLabel =
+        bestPrey.kind === 'deer'
+          ? 'Hunting deer'
+          : bestPrey.kind === 'wolf'
+            ? 'Tracking wolf'
+            : 'Hunting rabbit';
+      s.thought = `Tracking a ${bestPrey.kind} across the valley for meat and warm hides.`;
+      s.targetEntityId = bestPrey.id;
+      s.targetX = bestPrey.x;
+      s.targetZ = bestPrey.z;
+      s.actionTimer = 14;
+      return;
+    }
+  }
+
+  // Priority 7.3: Underground Digging at Mine Pit (Miners or anyone needing Iron Ore/Stone)
+  const minepit =
+    hhStructures.find((st) => st.kind === 'minepit' && st.buildProgress >= 1) ||
+    ctx.structures.find(
+      (st) => st.kind === 'minepit' && st.buildProgress >= 1 && dist2D(s.x, s.z, st.x, st.z) < 26
+    );
+  if (
+    minepit &&
+    !isFrail &&
+    (s.job === 'miner' || hasTrait(s, 'iron_miner') || s.inventory.ore < 2) &&
+    s.inventory.ore < 6
+  ) {
+    s.action = 'digging';
+    s.actionLabel = 'Digging in Mine Pit';
+    s.thought = 'Tunneling into the Mine Pit for deep stone and iron ore.';
+    s.targetEntityId = minepit.id;
+    s.targetX = minepit.x;
+    s.targetZ = minepit.z;
+    s.actionTimer = 46;
+    return;
+  }
+
+  // Priority 7.5: Socializing / Romance / Confronting Rivals
+  if (
+    s.needs.social < 58 &&
     s.socialCooldown <= 0 &&
     s.needs.hunger > 45 &&
     s.needs.warmth > 45 &&
     s.needs.energy > 35
   ) {
     const others = ctx.allSurvivors.filter(
-      (o) => o.id !== s.id && o.alive && o.action !== 'sleeping' && o.action !== 'fleeing'
+      (o) =>
+        o.id !== s.id &&
+        o.alive &&
+        o.action !== 'sleeping' &&
+        o.action !== 'fleeing' &&
+        o.action !== 'hunting'
     );
     if (others.length > 0) {
-      // Prefer visiting a partner or someone they haven't spoken to recently
       others.sort((a, b) => {
+        const relA = s.relationships[a.id] ?? 0;
+        const relB = s.relationships[b.id] ?? 0;
+        // Hot-headed residents sometimes seek out rivals; others prefer friends/partners
         const scoreA =
-          (s.partnerId === a.id ? 25 : 0) +
-          (s.relationships[a.id] ?? 0) * 0.25 -
-          dist2D(s.x, s.z, a.x, a.z) * 0.5;
+          (s.partnerId === a.id ? 28 : 0) +
+          (hasTrait(s, 'hot_headed') && relA < -20 ? 18 : relA * 0.35) -
+          dist2D(s.x, s.z, a.x, a.z) * 0.45;
         const scoreB =
-          (s.partnerId === b.id ? 25 : 0) +
-          (s.relationships[b.id] ?? 0) * 0.25 -
-          dist2D(s.x, s.z, b.x, b.z) * 0.5;
+          (s.partnerId === b.id ? 28 : 0) +
+          (hasTrait(s, 'hot_headed') && relB < -20 ? 18 : relB * 0.35) -
+          dist2D(s.x, s.z, b.x, b.z) * 0.45;
         return scoreB - scoreA;
       });
       const peer = others[0];
+      const peerRel = s.relationships[peer.id] ?? 0;
       s.action = 'socializing';
-      s.actionLabel = `Visiting ${peer.name}`;
-      s.thought = `Feeling restless—going to wander over and see what ${peer.name} is up to.`;
+      s.actionLabel = peerRel <= -25 ? `Confronting ${peer.name}` : `Visiting ${peer.name}`;
+      s.thought =
+        peerRel <= -25
+          ? `Still annoyed with ${peer.name}—going over to have words.`
+          : `Going to talk with ${peer.name} and check how camp is holding up.`;
       s.targetEntityId = peer.id;
       s.targetX = peer.x;
       s.targetZ = peer.z;
@@ -1421,6 +2424,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
           ctx.temperatureC <= 2 && (nextKind === 'campfire' || nextKind === 'leanto')
             ? `It is ${ctx.temperatureC}°C out—I need a ${bp.name} right away.`
             : `Staking out a ${bp.name}. This will take around ${formatDurationCompact(bp.buildDurationSec)}.`;
+        setSpeech(s, `Starting a ${bp.name}!`, 12);
       }
     }
   }
@@ -1459,6 +2463,16 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
         s.actionTimer = 62;
         return;
       }
+      if (minepit) {
+        s.action = 'digging';
+        s.actionLabel = 'Digging stone underground';
+        s.thought = `Digging stone from the Mine Pit for the ${STRUCTURE_BLUEPRINTS[blueprintSite.kind].name}.`;
+        s.targetEntityId = minepit.id;
+        s.targetX = minepit.x;
+        s.targetZ = minepit.z;
+        s.actionTimer = 46;
+        return;
+      }
     }
 
     if (
@@ -1479,7 +2493,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
 
   // Priority 9: Visit Sky Shrine occasionally
   const shrine = ctx.structures.find((st) => st.kind === 'shrine' && st.buildProgress >= 1);
-  if (shrine && Math.random() < 0.25) {
+  if (shrine && Math.random() < 0.22) {
     s.action = 'praying';
     s.actionLabel = 'Contemplating the sky';
     s.thought = 'Looking skyward at the Shrine. Whatever weather arrives, Hearthvale endures.';
@@ -1507,11 +2521,11 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
 
   // Priority 11: Bored wander — sometimes roam across districts to chance upon another resident!
   const otherAlive = ctx.allSurvivors.filter((o) => o.id !== s.id && o.alive);
-  if (otherAlive.length > 0 && Math.random() < 0.42 && s.socialCooldown <= 0) {
+  if (otherAlive.length > 0 && Math.random() < 0.45 && s.socialCooldown <= 0) {
     const targetPeer = otherAlive[Math.floor(Math.random() * otherAlive.length)];
     s.action = 'socializing';
     s.actionLabel = `Strolling toward ${targetPeer.name}`;
-    s.thought = `Bored around camp—wandering over to see if ${targetPeer.name} wants to talk or trade.`;
+    s.thought = `Wandering over to see what ${targetPeer.name} is up to.`;
     s.targetEntityId = targetPeer.id;
     s.targetX = targetPeer.x;
     s.targetZ = targetPeer.z;

@@ -5,7 +5,10 @@ import {
   createInitialSurvivor,
   normalizeSurvivorState,
   RESIDENT_TUNIC_PALETTE,
+  rollStarterSquadDraft,
+  runValleyElection,
   stepSurvivorAI,
+  stepWildlifeAI,
 } from './ai';
 import { SoundEngine } from './audio';
 import { GodToolVfxSystem } from './godEffects';
@@ -13,15 +16,26 @@ import {
   buildResourceMesh,
   buildStructureMesh,
   buildSurvivorRig,
+  buildWildlifeRig,
   createMaterialLibrary,
   type SharedMaterialLibrary,
   type SurvivorRig,
+  type WildlifeRig,
 } from './models';
-import { createTerrain, groundHeightAt, isWalkable, PLAYABLE_RADIUS, type TerrainBundle } from './terrain';
+import {
+  createTerrain,
+  groundHeightAt,
+  isWalkable,
+  PLAYABLE_RADIUS,
+  VALLEY_ZONES,
+  type TerrainBundle,
+} from './terrain';
 import { createProceduralTextures, type ProceduralTextureSet } from './textures';
 import {
   formatDurationCompact,
+  JOB_LABELS,
   STRUCTURE_BLUEPRINTS,
+  TRAIT_CATALOG,
   type ChronicleEntry,
   type ClimateForecastPoint,
   type GamePhase,
@@ -35,18 +49,22 @@ import {
   type ResourceKind,
   type ServerFxEvent,
   type ServerWorldState,
+  type SquadMemberDraft,
   type SurvivorState,
   type WeatherMode,
   type WeatherType,
+  type WildlifeEntity,
+  type WildlifeKind,
   type WorldResource,
   type WorldStructure,
 } from './types';
 
 export interface PlayerActionResult {
-  action: 'spawnSurvivor' | 'claimZone';
+  action: 'spawnSurvivor' | 'spawnSquad' | 'renameSurvivor' | 'renameZone' | 'claimZone';
   ok: boolean;
   error?: string;
   survivorId?: string;
+  survivorIds?: string[];
   zone?: HomeZone;
 }
 
@@ -54,9 +72,10 @@ export interface PlacementDraft {
   survivorName: string;
   tunicColor: string;
   zoneLabel: string;
+  members?: SquadMemberDraft[];
 }
 
-const HOME_ZONE_DEFAULT_RADIUS = 10.5;
+const HOME_ZONE_DEFAULT_RADIUS = 11.5;
 
 // Pre-allocated scratch objects to guarantee zero GC pressure in the render loop
 const _vec3 = new THREE.Vector3();
@@ -201,6 +220,10 @@ export class HearthvaleEngine {
     string,
     { rig: SurvivorRig; vx: number; vz: number; facing: number; tunicColor: string }
   >();
+  private wildlifeRigs = new Map<
+    string,
+    { rig: WildlifeRig; vx: number; vz: number; facing: number; kind: WildlifeKind }
+  >();
   private zoneVisuals = new Map<string, { group: THREE.Group; key: string }>();
   private hoverReticle: THREE.Mesh;
   private reticleMat: THREE.MeshBasicMaterial;
@@ -263,6 +286,9 @@ export class HearthvaleEngine {
   private resources: WorldResource[] = [];
   private structures: WorldStructure[] = [];
   private survivors: SurvivorState[] = [];
+  private wildlife: WildlifeEntity[] = [];
+  private leaderId: string | null = null;
+  private electionTimer = 75;
   private selectedSurvivorId = '';
   private homeZones: HomeZone[] = [];
   private chronicle: ChronicleEntry[] = [];
@@ -326,16 +352,16 @@ export class HearthvaleEngine {
     // Scene & Studio Environment Reflection
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color('#8cb5d8');
-    this.scene.fog = new THREE.FogExp2('#8cb5d8', 0.0095);
+    this.scene.fog = new THREE.FogExp2('#8cb5d8', 0.0046);
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     pmrem.dispose();
 
-    // Camera & OrbitControls
+    // Camera & OrbitControls (sized for expandable 5–10 tribe Hearthvale Valley)
     const aspect = (container.clientWidth || window.innerWidth) / (container.clientHeight || window.innerHeight);
-    this.camera = new THREE.PerspectiveCamera(46, aspect, 0.4, 240);
-    this.camera.position.set(22, 19, 25);
+    this.camera = new THREE.PerspectiveCamera(46, aspect, 0.4, 380);
+    this.camera.position.set(30, 25, 32);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = !this.isSoftwareGl;
@@ -343,8 +369,8 @@ export class HearthvaleEngine {
     this.controls.maxPolarAngle = Math.PI * 0.44;
     this.controls.minPolarAngle = 0.22;
     this.controls.minDistance = 8;
-    this.controls.maxDistance = 58;
-    this.controls.target.set(0, 1.2, 0);
+    this.controls.maxDistance = 108;
+    this.controls.target.set(4, 1.2, 0);
     this.controls.addEventListener('start', () => {
       if (this.followSurvivor) {
         this.followSurvivor = false;
@@ -357,7 +383,7 @@ export class HearthvaleEngine {
     this.textures = createProceduralTextures(maxAniso);
     this.materials = createMaterialLibrary(this.textures);
 
-    // Terrain, Real-Map Overlay & Water
+    // Terrain & Water
     this.terrain = createTerrain(this.textures.terrainAlbedo, this.textures.terrainBump);
     this.scene.add(this.terrain.mesh);
     this.scene.add(this.terrain.waterMesh);
@@ -368,16 +394,16 @@ export class HearthvaleEngine {
     this.scene.add(this.hemiLight);
 
     this.sunLight = new THREE.DirectionalLight('#fff2d6', 2.2);
-    this.sunLight.position.set(32, 42, 22);
+    this.sunLight.position.set(42, 54, 28);
     this.sunLight.castShadow = !this.isSoftwareGl;
     this.sunLight.shadow.mapSize.set(2048, 2048);
-    const d = 34;
+    const d = 54;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
     this.sunLight.shadow.camera.near = 2;
-    this.sunLight.shadow.camera.far = 115;
+    this.sunLight.shadow.camera.far = 185;
     this.sunLight.shadow.bias = -0.0005;
     this.sunLight.shadow.normalBias = 0.02;
     this.scene.add(this.sunLight);
@@ -591,11 +617,23 @@ export class HearthvaleEngine {
           } else if (msg?.type === 'world:fx' && msg.fx) {
             this.applyServerFx(msg.fx as ServerFxEvent);
           } else if (msg?.type === 'player:actionResult') {
+            const action: PlayerActionResult['action'] =
+              msg.action === 'claimZone'
+                ? 'claimZone'
+                : msg.action === 'spawnSquad'
+                  ? 'spawnSquad'
+                  : msg.action === 'renameSurvivor'
+                    ? 'renameSurvivor'
+                    : 'spawnSurvivor';
+            const survivorIds = Array.isArray(msg.survivorIds)
+              ? (msg.survivorIds as string[])
+              : undefined;
             const result: PlayerActionResult = {
-              action: msg.action === 'claimZone' ? 'claimZone' : 'spawnSurvivor',
+              action,
               ok: Boolean(msg.ok),
               error: typeof msg.error === 'string' ? msg.error : undefined,
-              survivorId: typeof msg.survivorId === 'string' ? msg.survivorId : undefined,
+              survivorId: typeof msg.survivorId === 'string' ? msg.survivorId : survivorIds?.[0],
+              survivorIds,
               zone: msg.zone as HomeZone | undefined,
             };
             if (result.ok && result.survivorId) {
@@ -716,16 +754,103 @@ export class HearthvaleEngine {
     }
   }
 
+  private reconcileWildlifeRigs(snapVisuals: boolean) {
+    const keepIds = new Set<string>();
+    for (const w of this.wildlife) {
+      if (!w.alive) continue;
+      keepIds.add(w.id);
+      const existing = this.wildlifeRigs.get(w.id);
+      if (!existing || existing.kind !== w.kind) {
+        if (existing) {
+          this.scene.remove(existing.rig.root);
+          existing.rig.disposeCustom();
+        }
+        const rig = buildWildlifeRig(w.kind, this.materials);
+        rig.root.userData = { entityKind: 'wildlife', entityId: w.id };
+        rig.root.position.set(w.x, groundHeightAt(w.x, w.z), w.z);
+        rig.root.rotation.y = w.facing;
+        this.scene.add(rig.root);
+        this.wildlifeRigs.set(w.id, {
+          rig,
+          vx: w.x,
+          vz: w.z,
+          facing: w.facing,
+          kind: w.kind,
+        });
+      } else if (snapVisuals) {
+        existing.vx = w.x;
+        existing.vz = w.z;
+        existing.facing = w.facing;
+      }
+    }
+
+    for (const [id, entry] of this.wildlifeRigs.entries()) {
+      if (!keepIds.has(id)) {
+        this.scene.remove(entry.rig.root);
+        entry.rig.disposeCustom();
+        this.wildlifeRigs.delete(id);
+        if (this.inspected?.id === id) this.inspected = null;
+      }
+    }
+  }
+
   private disposeZoneGroup(group: THREE.Group) {
+    const disposeMat = (mat: THREE.Material) => {
+      const withMap = mat as THREE.Material & { map?: THREE.Texture | null };
+      if (withMap.map) withMap.map.dispose();
+      mat.dispose();
+    };
     group.traverse((obj) => {
-      const m = obj as THREE.Mesh | THREE.Line;
-      if (m.geometry) m.geometry.dispose();
+      const m = obj as THREE.Mesh | THREE.Line | THREE.Sprite;
+      if ('geometry' in m && m.geometry) m.geometry.dispose();
       if (Array.isArray(m.material)) {
-        m.material.forEach((mat) => mat.dispose());
+        m.material.forEach(disposeMat);
       } else if (m.material) {
-        m.material.dispose();
+        disposeMat(m.material);
       }
     });
+  }
+
+  private buildTribeBannerSprite(label: string, ownerName: string, hexColor: string): THREE.Sprite {
+    const canvas = document.createElement('canvas');
+    canvas.width = 512;
+    canvas.height = 112;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const pad = 16;
+      const w = canvas.width - pad * 2;
+      const h = canvas.height - pad * 2;
+      ctx.fillStyle = 'rgba(18, 22, 19, 0.86)';
+      ctx.strokeStyle = hexColor;
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.roundRect(pad, pad, w, h, 16);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#f7f4ec';
+      ctx.font = 'bold 34px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label.slice(0, 26), canvas.width / 2, pad + 32);
+
+      ctx.fillStyle = '#c5c1b4';
+      ctx.font = '500 20px system-ui, -apple-system, sans-serif';
+      ctx.fillText(`Tribe of ${ownerName.slice(0, 24)}`, canvas.width / 2, pad + 62);
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const mat = new THREE.SpriteMaterial({
+      map: tex,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+    });
+    const sprite = new THREE.Sprite(mat);
+    sprite.scale.set(6.8, 1.5, 1);
+    sprite.renderOrder = 10;
+    return sprite;
   }
 
   private buildHomeZoneGroup(zone: HomeZone): THREE.Group {
@@ -763,9 +888,9 @@ export class HearthvaleEngine {
     });
     group.add(new THREE.LineLoop(innerGeo, innerMat));
 
-    // Four cardinal boundary stakes so territory edges read clearly in 3D daylight & night
-    const stakeGeo = new THREE.CylinderGeometry(0.06, 0.09, 0.72, 6);
-    const orbGeo = new THREE.OctahedronGeometry(0.14, 0);
+    // Four cardinal boundary stakes so tribe borders read clearly in 3D daylight & night
+    const stakeGeo = new THREE.CylinderGeometry(0.06, 0.09, 0.78, 6);
+    const orbGeo = new THREE.OctahedronGeometry(0.15, 0);
     const stakeMat = new THREE.MeshStandardMaterial({ color: '#5c4632', roughness: 0.9 });
     const orbMat = new THREE.MeshBasicMaterial({ color: ringColor });
     for (let k = 0; k < 4; k++) {
@@ -774,11 +899,22 @@ export class HearthvaleEngine {
       const sz = zone.z + Math.sin(a) * zone.radius;
       const sy = groundHeightAt(sx, sz);
       const stake = new THREE.Mesh(stakeGeo, stakeMat);
-      stake.position.set(sx, sy + 0.34, sz);
+      stake.position.set(sx, sy + 0.36, sz);
       const orb = new THREE.Mesh(orbGeo, orbMat);
-      orb.position.set(sx, sy + 0.82, sz);
+      orb.position.set(sx, sy + 0.88, sz);
       group.add(stake, orb);
     }
+
+    // Floating Tribe Banner above the zone's northern edge
+    const bannerZ = zone.z - zone.radius * 0.78;
+    const bannerY = groundHeightAt(zone.x, bannerZ) + 4.4;
+    const banner = this.buildTribeBannerSprite(
+      zone.label,
+      zone.ownerName,
+      zone.color || '#e5a94c'
+    );
+    banner.position.set(zone.x, bannerY, bannerZ);
+    group.add(banner);
 
     return group;
   }
@@ -788,7 +924,7 @@ export class HearthvaleEngine {
     for (const zItem of this.homeZones) {
       keepIds.add(zItem.id);
       const isOwn = Boolean(this.currentUserUid && zItem.ownerUid === this.currentUserUid);
-      const key = `${zItem.x.toFixed(2)},${zItem.z.toFixed(2)},${zItem.radius.toFixed(2)},${zItem.color},${isOwn ? 1 : 0}`;
+      const key = `${zItem.x.toFixed(2)},${zItem.z.toFixed(2)},${zItem.radius.toFixed(2)},${zItem.color},${zItem.label},${isOwn ? 1 : 0}`;
       const existing = this.zoneVisuals.get(zItem.id);
       if (forceRebuild || !existing || existing.key !== key) {
         if (existing) {
@@ -855,11 +991,14 @@ export class HearthvaleEngine {
     }
 
     this.survivors = incoming;
+    this.leaderId = state.leaderId ?? this.survivors.find((s) => s.isLeader && s.alive)?.id ?? null;
+    this.wildlife = Array.isArray(state.wildlife) ? state.wildlife : [];
     if (!this.survivors.some((s) => s.id === this.selectedSurvivorId)) {
       this.selectedSurvivorId = (this.survivors.find((s) => s.alive) ?? this.survivors[0]).id;
     }
 
     this.reconcileSurvivorRigs(isInit);
+    this.reconcileWildlifeRigs(isInit);
     this.syncHomeZoneMeshes(false);
 
     const anyAliveNow = this.survivors.some((s) => s.alive);
@@ -1483,11 +1622,11 @@ export class HearthvaleEngine {
       this.perimeterCrowns = null;
     }
 
-    const count = 130;
-    const trunkGeo = new THREE.CylinderGeometry(0.16, 0.3, 2.2, 6);
-    trunkGeo.translate(0, 1.1, 0);
-    const crownGeo = new THREE.ConeGeometry(1.45, 4.4, 7);
-    crownGeo.translate(0, 3.6, 0);
+    const count = 220;
+    const trunkGeo = new THREE.CylinderGeometry(0.18, 0.34, 2.4, 6);
+    trunkGeo.translate(0, 1.2, 0);
+    const crownGeo = new THREE.ConeGeometry(1.6, 4.9, 7);
+    crownGeo.translate(0, 3.9, 0);
 
     const trunks = new THREE.InstancedMesh(trunkGeo, this.materials.bark, count);
     const crowns = new THREE.InstancedMesh(crownGeo, this.materials.pineLeaf, count);
@@ -1496,18 +1635,18 @@ export class HearthvaleEngine {
 
     let placed = 0;
     for (let i = 0; i < count * 2 && placed < count; i++) {
-      const angle = (placed / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.25;
-      const radius = 34 + Math.random() * 24;
+      const angle = (placed / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.22;
+      const radius = PLAYABLE_RADIUS + 4 + Math.random() * 28;
       const x = Math.cos(angle) * radius;
       const z = Math.sin(angle) * radius;
       const y = groundHeightAt(x, z);
-      if (y < 0.1 || y > 13.5) continue;
+      if (y < 0.2 || y > 16.5) continue;
 
-      const s = 0.9 + Math.random() * 0.65;
-      _vec3.set(x, y - 0.15, z);
+      const s = 0.95 + Math.random() * 0.72;
+      _vec3.set(x, y - 0.18, z);
       _euler.set(0, Math.random() * Math.PI * 2, 0);
       _quat.setFromEuler(_euler);
-      _scale.set(s, s * (0.95 + Math.random() * 0.3), s);
+      _scale.set(s, s * (0.95 + Math.random() * 0.35), s);
       _mat4.compose(_vec3, _quat, _scale);
 
       trunks.setMatrixAt(placed, _mat4);
@@ -1560,39 +1699,92 @@ export class HearthvaleEngine {
     this.wetness = this.weather === 'rain' || this.weather === 'storm' ? 0.75 : 0;
     this.chronicle = [];
     this.inspected = null;
-    const alden = createInitialSurvivor(1, { name: 'Alden', x: 0.8, z: 1.4, tunicColor: RESIDENT_TUNIC_PALETTE[0] });
-    const mira = createInitialSurvivor(1, { name: 'Mira', x: -13.5, z: -10.5, tunicColor: RESIDENT_TUNIC_PALETTE[1] });
-    const rowan = createInitialSurvivor(1, { name: 'Rowan', x: 14.0, z: -9.0, tunicColor: RESIDENT_TUNIC_PALETTE[2] });
-    this.survivors = [alden, mira, rowan];
-    this.selectedSurvivorId = alden.id;
+    const starterDraft = rollStarterSquadDraft(['Alden', 'Mira', 'Rowan', 'Maren', 'Orin']);
+    const starterCoords: [number, number][] = [
+      [0.8, 1.4],
+      [-5.2, 2.2],
+      [5.5, -2.0],
+      [-2.8, -5.0],
+      [3.4, 5.2],
+    ];
+    this.survivors = starterDraft.map((draft, i) =>
+      createInitialSurvivor(1, {
+        id: this.nextId('survivor'),
+        name: draft.name,
+        x: starterCoords[i][0],
+        z: starterCoords[i][1],
+        tunicColor: draft.tunicColor,
+        householdId: 'hh_founders',
+        traits: draft.traits,
+      })
+    );
+    this.leaderId = null;
+    this.electionTimer = 75;
+    this.selectedSurvivorId = this.survivors[0].id;
     this.homeZones = [];
+    this.wildlife = [];
+    const spawnAnimal = (kind: WildlifeKind, count: number) => {
+      let made = 0;
+      let tries = 0;
+      while (made < count && tries < count * 12) {
+        tries++;
+        const a = Math.random() * Math.PI * 2;
+        const r = kind === 'wolf' ? 17 + Math.random() * 10 : 9 + Math.random() * 16;
+        const x = Math.cos(a) * r;
+        const z = Math.sin(a) * r;
+        if (!isWalkable(x, z)) continue;
+        const maxHp = kind === 'deer' ? 40 : kind === 'wolf' ? 50 : 18;
+        this.wildlife.push({
+          id: this.nextId('wild'),
+          kind,
+          x,
+          z,
+          targetX: x,
+          targetZ: z,
+          facing: Math.random() * Math.PI * 2,
+          hp: maxHp,
+          maxHp,
+          alive: true,
+          state: 'grazing',
+          stateTimer: 4 + Math.random() * 8,
+          walkCycle: 0,
+        });
+        made++;
+      }
+    };
+    spawnAnimal('deer', 8);
+    spawnAnimal('rabbit', 10);
+    spawnAnimal('wolf', 4);
+
     this.reconcileSurvivorRigs(true);
+    this.reconcileWildlifeRigs(true);
     this.syncHomeZoneMeshes(true);
     this.syncSurvivorMesh(0);
 
     const spawnBatch = (kind: ResourceKind, count: number, minR: number, maxR: number) => {
       let tries = 0;
       let made = 0;
-      while (made < count && tries < count * 12) {
+      while (made < count && tries < count * 18) {
         tries++;
         const a = Math.random() * Math.PI * 2;
-        const r = minR + Math.random() * (maxR - minR);
+        const r = Math.sqrt(Math.random()) * (maxR - minR) + minR;
         const x = Math.cos(a) * r;
         const z = Math.sin(a) * r;
         if (!isWalkable(x, z)) continue;
-        if (this.resources.some((res) => Math.hypot(res.x - x, res.z - z) < 2.6)) continue;
+        if (VALLEY_ZONES.some((zone) => Math.hypot(zone.x - x, zone.z - z) < 6.4)) continue;
+        if (this.resources.some((res) => Math.hypot(res.x - x, res.z - z) < 3.0)) continue;
         this.spawnResource(kind, x, z, false, true);
         made++;
       }
     };
 
-    spawnBatch('pine', 18, 9, 26);
-    spawnBatch('oak', 12, 7.5, 24);
-    spawnBatch('berries', 9, 5.5, 20);
-    spawnBatch('rock', 11, 7.5, 25);
+    spawnBatch('pine', 52, 9, PLAYABLE_RADIUS - 3);
+    spawnBatch('oak', 28, 8, PLAYABLE_RADIUS - 5);
+    spawnBatch('berries', 30, 7, PLAYABLE_RADIUS - 6);
+    spawnBatch('rock', 30, 10, PLAYABLE_RADIUS - 3);
 
     this.addChronicle(
-      `${alden.name}, ${mira.name}, and ${rowan.name} settled across Hearthvale (1:1 real-time synced to ${this.timeZoneId}).`,
+      `Five founders (${this.survivors.map((s) => s.name).join(', ')}) woke up in Hearthvale Valley—10 clearings await new tribes.`,
       'milestone'
     );
     this.saveWorldState();
@@ -1777,14 +1969,45 @@ export class HearthvaleEngine {
     this.pushHud(true);
   }
 
-  public requestAutoSpawnSurvivor(draft: PlacementDraft): boolean {
+  public requestAutoSpawnSurvivor(draft: PlacementDraft, x?: number, z?: number): boolean {
     this.sound.unlock();
     this.cancelPlacementMode();
+    const hasCoords = typeof x === 'number' && typeof z === 'number' && Number.isFinite(x) && Number.isFinite(z);
+    if (draft.members && draft.members.length > 0) {
+      return this.sendToServer({
+        type: 'player:spawnSquad',
+        members: draft.members,
+        tunicColor: draft.tunicColor,
+        zoneLabel: draft.zoneLabel,
+        ...(hasCoords ? { x, z } : {}),
+      });
+    }
     return this.sendToServer({
       type: 'player:spawnSurvivor',
       survivorName: draft.survivorName,
       tunicColor: draft.tunicColor,
       zoneLabel: draft.zoneLabel,
+      ...(hasCoords ? { x, z } : {}),
+    });
+  }
+
+  public requestRenameSurvivor(survivorId: string, name: string): boolean {
+    const clean = name.trim().slice(0, 24);
+    if (!clean) return false;
+    return this.sendToServer({
+      type: 'player:renameSurvivor',
+      survivorId,
+      newName: clean,
+    });
+  }
+
+  public requestRenameZone(label: string, color?: string): boolean {
+    const clean = label.trim().slice(0, 32);
+    if (!clean) return false;
+    return this.sendToServer({
+      type: 'zone:rename',
+      label: clean,
+      ...(color ? { color } : {}),
     });
   }
 
@@ -1807,20 +2030,20 @@ export class HearthvaleEngine {
 
   public setSpeed(speed: number) {
     this.sound.unlock();
-    this.speed = speed;
-    if (this.phase === 'paused' && speed > 0) this.phase = 'playing';
-    if (this.sendToServer({ type: 'world:speed', speed })) {
+    // Strictly real-time 1:1 (or paused 0)
+    const clamped = speed <= 0 ? 0 : 1;
+    this.speed = clamped;
+    if (this.phase === 'paused' && clamped > 0) this.phase = 'playing';
+    if (this.sendToServer({ type: 'world:speed', speed: clamped })) {
       this.pushHud(true);
       return;
     }
-    if (speed === 1) {
+    if (clamped === 1) {
       this.realTimeSynced = true;
       this.timeOfDay = getLocalTimeOfDayInZone(this.timeZoneId);
       if (this.weatherMode === 'live' && this.liveWeather) {
         this.weather = this.liveWeather.current.weather;
       }
-    } else if (speed > 1) {
-      this.realTimeSynced = false;
     }
     this.pushHud(true);
   }
@@ -2535,12 +2758,18 @@ export class HearthvaleEngine {
     this.iceCover += (targetIce - this.iceCover) * envStep;
     this.wetness += (targetWet - this.wetness) * envStep;
 
-    // 3. Resources (berry regrowth ~2h, natural saplings over hours, pop-in growth)
+    // 3. Resources (sustainable berry regrowth, natural saplings & stone outcrops)
     let treeCount = 0;
     let berryCount = 0;
+    let productiveBerryCount = 0;
+    let rockCount = 0;
     for (const r of this.resources) {
       if (r.kind === 'pine' || r.kind === 'oak') treeCount++;
-      if (r.kind === 'berries') berryCount++;
+      if (r.kind === 'berries') {
+        berryCount++;
+        if (r.amount > 0) productiveBerryCount++;
+      }
+      if (r.kind === 'rock') rockCount++;
       if (r.growth < 1) {
         r.growth = Math.min(1, r.growth + (isOfflineCatchup ? 1 : visualDt * 2.8));
       }
@@ -2548,17 +2777,17 @@ export class HearthvaleEngine {
         r.shakeTimer = Math.max(0, r.shakeTimer - visualDt);
       }
       if (r.kind === 'berries' && r.amount < r.maxAmount) {
-        const weatherRate = this.weather === 'rain' ? 1.8 : this.weather === 'snow' || this.weather === 'icy' ? 0.25 : 1.0;
-        r.regrowTimer += simDt * weatherRate;
-        if (r.regrowTimer > 5400) {
-          // ~1.5 real hours per berry regrowth
+        const weatherRate = this.weather === 'rain' ? 1.6 : this.weather === 'snow' || this.weather === 'icy' ? 0.65 : 1.0;
+        const scarcityBoost = productiveBerryCount < 4 ? 1.8 : 1.0;
+        r.regrowTimer += simDt * weatherRate * scarcityBoost;
+        if (r.regrowTimer > 2700) {
           r.regrowTimer = 0;
           r.amount = Math.min(r.maxAmount, r.amount + 2);
         }
       }
     }
 
-    if (treeCount < 14 && Math.random() < (simDt / 7200) * (this.weather === 'rain' ? 1.6 : 0.7)) {
+    if (treeCount < 22 && Math.random() < (simDt / 4800) * (this.weather === 'rain' ? 1.6 : 0.85)) {
       const a = Math.random() * Math.PI * 2;
       const rad = 11 + Math.random() * 14;
       const sx = Math.cos(a) * rad;
@@ -2567,7 +2796,7 @@ export class HearthvaleEngine {
         this.spawnResource(Math.random() > 0.5 ? 'pine' : 'oak', sx, sz, false, isOfflineCatchup);
       }
     }
-    if (berryCount < 4 && Math.random() < simDt / 9000) {
+    if ((berryCount < 12 || productiveBerryCount < 4) && berryCount < 16 && Math.random() < simDt / 3600) {
       const a = Math.random() * Math.PI * 2;
       const rad = 8 + Math.random() * 14;
       const sx = Math.cos(a) * rad;
@@ -2576,13 +2805,22 @@ export class HearthvaleEngine {
         this.spawnResource('berries', sx, sz, false, isOfflineCatchup);
       }
     }
+    if (rockCount < 9 && Math.random() < simDt / 7200) {
+      const a = Math.random() * Math.PI * 2;
+      const rad = 9 + Math.random() * 15;
+      const sx = Math.cos(a) * rad;
+      const sz = Math.sin(a) * rad;
+      if (isWalkable(sx, sz) && !this.structures.some((st) => Math.hypot(st.x - sx, st.z - sz) < 4.5)) {
+        this.spawnResource('rock', sx, sz, false, isOfflineCatchup);
+      }
+    }
 
-    // 4. Structures (real-time campfire burn ~5 hours per stoke, garden crop growth ~10 hours)
+    // 4. Structures (real-time campfire burn ~12 hours per full load, garden crop growth ~8h normal / ~12h winter)
     for (const st of this.structures) {
       if (st.buildProgress < 1) continue;
       if (st.kind === 'campfire' && st.fuel > 0) {
-        const rainDrain = this.weather === 'rain' ? 1.8 : this.weather === 'storm' ? 2.5 : 1.0;
-        st.fuel = Math.max(0, st.fuel - (100 / 18000) * rainDrain * simDt);
+        const rainDrain = this.weather === 'rain' ? 1.3 : this.weather === 'storm' ? 1.6 : 1.0;
+        st.fuel = Math.max(0, st.fuel - (100 / 43200) * rainDrain * simDt);
         if (!isOfflineCatchup && st.fuel > 5 && Math.random() < visualDt * 7) {
           const gy = groundHeightAt(st.x, st.z);
           this.emitParticles(
@@ -2601,12 +2839,36 @@ export class HearthvaleEngine {
       if (st.kind === 'garden' && st.cropGrowth < 1) {
         const rate =
           this.weather === 'rain'
-            ? 1 / 24000
+            ? 1 / 18000
             : this.weather === 'snow' || this.weather === 'icy'
-              ? 1 / 90000
-              : 1 / 36000;
+              ? 1 / 43200
+              : 1 / 28800;
         st.cropGrowth = Math.min(1, st.cropGrowth + rate * simDt);
       }
+    }
+
+    // 4.5 Step Wildlife & Democratic Leader Election (Offline Fallback)
+    stepWildlifeAI(
+      simDt,
+      visualDt,
+      this.wildlife,
+      this.survivors,
+      this.structures,
+      this.timeOfDay,
+      isOfflineCatchup
+    );
+    this.electionTimer -= simDt;
+    const leaderAlive = this.leaderId
+      ? this.survivors.some((s) => s.id === this.leaderId && s.alive)
+      : false;
+    if (!isOfflineCatchup && (this.electionTimer <= 0 || (this.leaderId && !leaderAlive))) {
+      const elected = runValleyElection(
+        this.survivors,
+        (text, tone) => this.addChronicle(text, tone),
+        (x, z) => this.godVfx.triggerSocialFx(x, z, 'vote')
+      );
+      this.leaderId = elected ? elected.id : null;
+      this.electionTimer = 86400;
     }
 
     // 5. Step Autonomous Residents AI (Offline Fallback)
@@ -2623,6 +2885,7 @@ export class HearthvaleEngine {
         isOfflineCatchup,
         resources: this.resources,
         structures: this.structures,
+        wildlife: this.wildlife,
         survivor: resident,
         allSurvivors: this.survivors,
         addChronicle: (text, tone) => this.addChronicle(text, tone),
@@ -2761,7 +3024,7 @@ export class HearthvaleEngine {
     const sunX = Math.cos(sunAngle);
     const sunZ = 0.35;
 
-    const orbitR = 72;
+    const orbitR = 138;
     this.sunDisc.position.set(sunX * orbitR, sunY * orbitR, sunZ * orbitR);
     this.sunDisc.visible = sunY > -0.15;
     this.moonDisc.position.set(-sunX * orbitR, -sunY * orbitR, -sunZ * orbitR);
@@ -2788,19 +3051,24 @@ export class HearthvaleEngine {
       this.scene.fog.color.copy(skyFinal);
       const baseDensity =
         this.weather === 'storm'
-          ? 0.015
+          ? 0.0085
           : this.weather === 'snow'
-            ? 0.014
+            ? 0.0076
             : this.weather === 'icy'
-              ? 0.0115
+              ? 0.0062
               : this.weather === 'rain'
-                ? 0.012
-                : 0.0085;
+                ? 0.0066
+                : 0.0044;
       this.scene.fog.density = baseDensity;
     }
 
+    // Center shadow frustum around camera target (snapped to 2u grid to avoid shadow shimmer)
+    const anchorX = Math.round(this.controls.target.x * 0.5) * 2;
+    const anchorZ = Math.round(this.controls.target.z * 0.5) * 2;
+    this.sunLight.target.position.set(anchorX, 0, anchorZ);
+
     if (sunY >= -0.05) {
-      this.sunLight.position.set(sunX * 48, Math.max(8, sunY * 52), sunZ * 42);
+      this.sunLight.position.set(anchorX + sunX * 64, Math.max(12, sunY * 68), anchorZ + sunZ * 54);
       this.sunLight.color.set('#fff3d9').lerp(new THREE.Color('#ff9d57'), twilight * 0.65);
       if (this.weather === 'icy') {
         this.sunLight.color.lerp(new THREE.Color('#d2ecff'), 0.35);
@@ -2817,7 +3085,7 @@ export class HearthvaleEngine {
                 : 1.0;
       this.sunLight.intensity = (0.35 + dayAmount * 1.95) * weatherDim;
     } else {
-      this.sunLight.position.set(-sunX * 42, Math.max(12, -sunY * 46), -sunZ * 38);
+      this.sunLight.position.set(anchorX - sunX * 56, Math.max(14, -sunY * 60), anchorZ - sunZ * 48);
       this.sunLight.color.set('#8cb0e0');
       this.sunLight.intensity = 0.48;
     }
@@ -2881,16 +3149,30 @@ export class HearthvaleEngine {
       rig.root.position.set(entry.vx, gy, entry.vz);
       rig.root.rotation.y = entry.facing;
       rig.setVisuals(s.carryVisual, s.toolVisual);
+      rig.setTraitsAndRole({
+        traits: s.traits ?? [],
+        isLeader: Boolean(s.isLeader),
+        hasFurCloak: Boolean(s.hasFurCloak),
+        hasMobilityAid: Boolean(s.hasMobilityAid),
+        speechText: s.speechText ?? null,
+      });
       rig.setSelected(s.id === selectedId);
 
       const moving = Math.hypot(s.targetX - s.x, s.targetZ - s.z) > 1.0 && s.action !== 'sleeping';
       const working =
         s.action === 'chopping' ||
         s.action === 'mining' ||
+        s.action === 'digging' ||
+        s.action === 'crafting' ||
+        s.action === 'hunting' ||
         s.action === 'building' ||
         s.action === 'repairing' ||
         s.action === 'foraging';
-      const social = s.action === 'socializing' || s.action === 'trading';
+      const social =
+        s.action === 'socializing' ||
+        s.action === 'trading' ||
+        s.action === 'arguing' ||
+        s.action === 'voting';
 
       if (this.serverConnected && dt > 0) {
         if (moving) s.walkCycle += dt * 7.5;
@@ -2900,6 +3182,7 @@ export class HearthvaleEngine {
       if (s.action === 'sleeping') {
         rig.bodyPivot.position.y = -0.22;
         rig.bodyPivot.rotation.x = 0.25;
+        rig.bodyPivot.rotation.z = 0;
         rig.leftLeg.rotation.x = -0.8;
         rig.rightLeg.rotation.x = -0.8;
         rig.leftArm.rotation.x = -0.35;
@@ -2907,42 +3190,105 @@ export class HearthvaleEngine {
         rig.head.rotation.x = 0.32;
       } else if (moving) {
         const stride = Math.sin(s.walkCycle);
-        rig.bodyPivot.position.y = Math.abs(Math.cos(s.walkCycle)) * 0.08;
+        const limp = (s.traits ?? []).includes('one_legged');
+        rig.bodyPivot.position.y = Math.abs(Math.cos(s.walkCycle)) * (limp ? 0.11 : 0.08);
         rig.bodyPivot.rotation.x = 0.08;
+        rig.bodyPivot.rotation.z = limp ? Math.sin(s.walkCycle) * 0.08 : 0;
         rig.leftLeg.rotation.x = stride * 0.65;
-        rig.rightLeg.rotation.x = -stride * 0.65;
+        rig.rightLeg.rotation.x = -stride * (limp ? 0.35 : 0.65);
         rig.leftArm.rotation.x = -stride * 0.55;
-        rig.rightArm.rotation.x = s.toolVisual === 'torch' ? -1.05 : stride * 0.55;
+        rig.rightArm.rotation.x =
+          s.toolVisual === 'torch' || s.toolVisual === 'spear'
+            ? -1.05
+            : s.toolVisual === 'cane'
+              ? -0.35 + stride * 0.25
+              : stride * 0.55;
         rig.head.rotation.x = 0;
       } else if (working) {
         const swing = Math.sin(s.workSwingPhase);
         rig.bodyPivot.position.y = 0;
         rig.bodyPivot.rotation.x = 0.14 + Math.max(0, swing) * 0.14;
+        rig.bodyPivot.rotation.z = 0;
         rig.leftLeg.rotation.x = 0;
         rig.rightLeg.rotation.x = 0;
         rig.rightArm.rotation.x = -1.25 + swing * 0.95;
         rig.leftArm.rotation.x = -0.35 + swing * 0.25;
         rig.head.rotation.x = 0.12;
       } else if (social) {
-        const nod = Math.sin(this.simTime * 5.2 + s.x);
-        rig.bodyPivot.position.y = Math.abs(nod) * 0.03;
+        const speed = s.action === 'arguing' ? 10.5 : 5.2;
+        const nod = Math.sin(this.simTime * speed + s.x);
+        rig.bodyPivot.position.y = Math.abs(nod) * (s.action === 'arguing' ? 0.06 : 0.03);
         rig.bodyPivot.rotation.x = 0;
+        rig.bodyPivot.rotation.z = 0;
         rig.leftLeg.rotation.x = 0;
         rig.rightLeg.rotation.x = 0;
-        rig.leftArm.rotation.x = -0.45 + nod * 0.28;
-        rig.rightArm.rotation.x = -0.55 - nod * 0.32;
-        rig.head.rotation.x = nod * 0.16;
+        rig.leftArm.rotation.x = s.action === 'arguing' ? -0.95 + nod * 0.5 : -0.45 + nod * 0.28;
+        rig.rightArm.rotation.x = s.action === 'arguing' ? -1.05 - nod * 0.55 : -0.55 - nod * 0.32;
+        rig.head.rotation.x = nod * 0.18;
         rig.head.rotation.y = Math.sin(this.simTime * 2.1 + s.z) * 0.22;
       } else {
         const breath = Math.sin(this.simTime * 2.4 + s.x * 0.5);
         rig.bodyPivot.position.y = breath * 0.025;
         rig.bodyPivot.rotation.x = 0;
+        rig.bodyPivot.rotation.z = 0;
         rig.leftLeg.rotation.x = THREE.MathUtils.damp(rig.leftLeg.rotation.x, 0, 8, dt || 0.016);
         rig.rightLeg.rotation.x = THREE.MathUtils.damp(rig.rightLeg.rotation.x, 0, 8, dt || 0.016);
         rig.leftArm.rotation.x = THREE.MathUtils.damp(rig.leftArm.rotation.x, 0, 8, dt || 0.016);
         rig.rightArm.rotation.x = THREE.MathUtils.damp(rig.rightArm.rotation.x, 0, 8, dt || 0.016);
         rig.head.rotation.y = Math.sin(this.simTime * 0.9 + s.z * 0.3) * 0.18;
         rig.head.rotation.x = s.action === 'praying' ? -0.35 : 0;
+      }
+    }
+  }
+
+  private syncWildlifeMeshes(dt: number) {
+    for (const w of this.wildlife) {
+      const entry = this.wildlifeRigs.get(w.id);
+      if (!entry) continue;
+      entry.rig.root.visible = w.alive;
+      if (!w.alive) continue;
+
+      if (this.serverConnected && dt > 0) {
+        entry.vx = THREE.MathUtils.damp(entry.vx, w.x, 8, dt);
+        entry.vz = THREE.MathUtils.damp(entry.vz, w.z, 8, dt);
+        const diff = Math.atan2(Math.sin(w.facing - entry.facing), Math.cos(w.facing - entry.facing));
+        entry.facing += diff * Math.min(1, dt * 8);
+      } else {
+        entry.vx = w.x;
+        entry.vz = w.z;
+        entry.facing = w.facing;
+      }
+
+      const gy = groundHeightAt(entry.vx, entry.vz);
+      entry.rig.root.position.set(entry.vx, gy, entry.vz);
+      entry.rig.root.rotation.y = entry.facing;
+
+      const moving = w.state === 'wandering' || w.state === 'fleeing' || w.state === 'stalking';
+      const gaitFreq = w.state === 'fleeing' ? 14 : w.kind === 'rabbit' ? 11 : 7;
+      const phase = this.simTime * gaitFreq + w.x * 1.3;
+
+      if (moving) {
+        if (w.kind === 'rabbit') {
+          entry.rig.bodyPivot.position.y = Math.abs(Math.sin(phase)) * 0.22;
+          entry.rig.bodyPivot.rotation.x = Math.cos(phase) * 0.14;
+        } else {
+          entry.rig.bodyPivot.position.y = Math.abs(Math.sin(phase)) * 0.06;
+          entry.rig.legs.forEach((leg, idx) => {
+            leg.rotation.x = Math.sin(phase + (idx % 2 === 0 ? 0 : Math.PI)) * 0.55;
+          });
+        }
+        entry.rig.head.rotation.x = 0;
+      } else {
+        entry.rig.bodyPivot.position.y = 0;
+        entry.rig.bodyPivot.rotation.x = 0;
+        entry.rig.legs.forEach((leg) => {
+          leg.rotation.x = 0;
+        });
+        entry.rig.head.rotation.x =
+          w.kind === 'deer' ? 0.35 + Math.sin(this.simTime * 2.2 + w.z) * 0.12 : 0.08;
+      }
+      if (entry.rig.tail) {
+        entry.rig.tail.rotation.y = Math.sin(this.simTime * 4.5 + w.x) * 0.25;
       }
     }
   }
@@ -3168,6 +3514,19 @@ export class HearthvaleEngine {
       this.camera.position.z += this.controls.target.z - prevTargetZ;
     }
 
+    // Keep camera pan inside the scenic valley rim
+    const panDist = Math.hypot(this.controls.target.x, this.controls.target.z);
+    const maxPan = PLAYABLE_RADIUS + 8;
+    if (panDist > maxPan) {
+      const k = maxPan / panDist;
+      const nextX = this.controls.target.x * k;
+      const nextZ = this.controls.target.z * k;
+      this.camera.position.x += nextX - this.controls.target.x;
+      this.camera.position.z += nextZ - this.controls.target.z;
+      this.controls.target.x = nextX;
+      this.controls.target.z = nextZ;
+    }
+
     this.controls.update();
 
     if (this.shakeIntensity > 0.005) {
@@ -3204,6 +3563,7 @@ export class HearthvaleEngine {
 
     this.updateAtmosphereAndLighting();
     this.syncSurvivorMesh(dt);
+    this.syncWildlifeMeshes(dt);
     this.syncDynamicMeshes(dt);
     this.updateWeatherAndParticles(dt);
     this.updateCamera(dt);
@@ -3328,14 +3688,25 @@ export class HearthvaleEngine {
         }
         const draft = this.pendingPlacementDraft;
         if (this.placementMode === 'spawn_agent' && draft) {
-          this.sendToServer({
-            type: 'player:spawnSurvivor',
-            survivorName: draft.survivorName,
-            tunicColor: draft.tunicColor,
-            zoneLabel: draft.zoneLabel,
-            x: pt.x,
-            z: pt.z,
-          });
+          if (draft.members && draft.members.length > 0) {
+            this.sendToServer({
+              type: 'player:spawnSquad',
+              members: draft.members,
+              tunicColor: draft.tunicColor,
+              zoneLabel: draft.zoneLabel,
+              x: pt.x,
+              z: pt.z,
+            });
+          } else {
+            this.sendToServer({
+              type: 'player:spawnSurvivor',
+              survivorName: draft.survivorName,
+              tunicColor: draft.tunicColor,
+              zoneLabel: draft.zoneLabel,
+              x: pt.x,
+              z: pt.z,
+            });
+          }
         } else if (this.placementMode === 'claim_zone' && draft) {
           this.sendToServer({
             type: 'zone:claim',
@@ -3360,6 +3731,7 @@ export class HearthvaleEngine {
 
     const targets: THREE.Object3D[] = [
       ...Array.from(this.survivorRigs.values()).map((entry) => entry.rig.root),
+      ...Array.from(this.wildlifeRigs.values()).map((entry) => entry.rig.root),
       ...Array.from(this.structureMeshes.values()),
       ...Array.from(this.resourceMeshes.values()),
     ];
@@ -3372,6 +3744,8 @@ export class HearthvaleEngine {
       if (obj?.userData?.entityKind === 'survivor') {
         this.selectSurvivor(obj.userData.entityId, false);
         this.inspectSurvivor(obj.userData.entityId);
+      } else if (obj?.userData?.entityKind === 'wildlife') {
+        this.inspectWildlife(obj.userData.entityId);
       } else if (obj?.userData?.entityKind === 'structure') {
         this.inspectStructure(obj.userData.entityId);
       } else if (obj?.userData?.entityKind === 'resource') {
@@ -3385,6 +3759,25 @@ export class HearthvaleEngine {
 
   private inspectSurvivor(id?: string) {
     this.inspectSurvivorQuiet(id);
+    this.pushHud(true);
+  }
+
+  private inspectWildlife(id: string) {
+    const w = this.wildlife.find((item) => item.id === id && item.alive);
+    if (!w) return;
+    const labels: Record<WildlifeKind, { name: string; role: string; loot: string }> = {
+      deer: { name: 'Valley Stag', role: 'Wild Prey', loot: 'Yields 5 Food · 2 Hide' },
+      rabbit: { name: 'Meadow Rabbit', role: 'Small Game', loot: 'Yields 3 Food · 1 Hide' },
+      wolf: { name: 'Grey Wolf', role: 'Wild Predator', loot: 'Prowls near camp · Yields 2 Food · 2 Hide' },
+    };
+    const meta = labels[w.kind];
+    this.inspected = {
+      kind: 'wildlife',
+      id: w.id,
+      title: meta.name,
+      subtitle: `${meta.role} · ${w.state}`,
+      details: [`Vitality: ${Math.round(w.hp)} / ${w.maxHp}`, meta.loot],
+    };
     this.pushHud(true);
   }
 
@@ -3410,7 +3803,7 @@ export class HearthvaleEngine {
       subtitle: r.blessedByGod ? 'Summoned by God' : 'Natural Resource',
       details: [
         r.kind === 'crate'
-          ? 'Contains +6 Wood, +4 Stone, +4 Food'
+          ? 'Contains +6 Wood, +4 Stone, +4 Food, +1 Ore'
           : `Remaining Yield: ${r.amount} / ${r.maxAmount}`,
       ],
     };
@@ -3473,6 +3866,8 @@ export class HearthvaleEngine {
     const { points: climateForecast, advisory: climateAdvisory } = this.buildClimateForecast();
     const tempC = this.computeCurrentTemperatureC();
     const friendsCount = Object.values(s.relationships || {}).filter((v) => v >= 20).length;
+    const rivalsCount = Object.values(s.relationships || {}).filter((v) => v <= -25).length;
+    const leaderObj = this.survivors.find((res) => res.alive && (res.isLeader || res.id === this.leaderId));
 
     this.onHudUpdate({
       phase: this.phase,
@@ -3503,6 +3898,8 @@ export class HearthvaleEngine {
       followSurvivor: this.followSurvivor,
       muted: this.sound.isMuted(),
       selectedSurvivorId: s.id,
+      leaderId: leaderObj?.id ?? null,
+      leaderName: leaderObj?.name ?? null,
       survivorsSummary: this.survivors.map((res) => ({
         id: res.id,
         name: res.name,
@@ -3513,6 +3910,9 @@ export class HearthvaleEngine {
         partnerName: res.partnerName,
         actionLabel: res.actionLabel,
         householdId: res.householdId,
+        traits: res.traits ?? [],
+        job: res.job ?? 'unassigned',
+        isLeader: Boolean(res.isLeader),
       })),
       homeZones: this.homeZones,
       survivor: {
@@ -3525,6 +3925,15 @@ export class HearthvaleEngine {
         ownerUid: s.ownerUid,
         ownerName: s.ownerName,
         friendsCount,
+        rivalsCount,
+        traits: s.traits ?? [],
+        job: s.job ?? 'unassigned',
+        isLeader: Boolean(s.isLeader),
+        toolTier: s.toolTier ?? 0,
+        hasSpear: Boolean(s.hasSpear),
+        hasFurCloak: Boolean(s.hasFurCloak),
+        hasMobilityAid: Boolean(s.hasMobilityAid),
+        speechText: s.speechText ?? null,
         alive: s.alive,
         causeOfDeath: s.causeOfDeath,
         action: s.action,
@@ -3545,59 +3954,74 @@ export class HearthvaleEngine {
         treeCount: this.resources.filter((r) => r.kind === 'pine' || r.kind === 'oak').length,
         berryCount: this.resources.filter((r) => r.kind === 'berries').length,
         rockCount: this.resources.filter((r) => r.kind === 'rock').length,
+        wildlifeCount: this.wildlife.filter((w) => w.alive).length,
       },
       chronicle: this.chronicle,
       inspected: this.inspected,
       climateForecast,
       climateAdvisory,
-      mapData: this.mapProfile
-        ? {
-            profile: this.mapProfile,
-            survivorX: s.x,
-            survivorZ: s.z,
-            survivorFacing: s.facing,
-            survivors: this.survivors.map((res) => ({
-              id: res.id,
-              name: res.name,
-              x: res.x,
-              z: res.z,
-              tunicColor: res.tunicColor,
-              alive: res.alive,
-              selected: res.id === s.id,
-              ownerName: res.ownerName,
-            })),
-            homeZones: this.homeZones,
-            structures: this.structures
-              .filter((st) => st.kind !== 'gravestone')
-              .map((st) => ({
-                id: st.id,
-                x: st.x,
-                z: st.z,
-                kind: st.kind,
-                complete: st.buildProgress >= 1,
-              })),
-          }
-        : null,
+      mapData: {
+        profile: null,
+        worldName: 'Hearthvale Valley',
+        playableRadius: PLAYABLE_RADIUS,
+        survivorX: s.x,
+        survivorZ: s.z,
+        survivorFacing: s.facing,
+        survivors: this.survivors.map((res) => ({
+          id: res.id,
+          name: res.name,
+          x: res.x,
+          z: res.z,
+          tunicColor: res.tunicColor,
+          alive: res.alive,
+          selected: res.id === s.id,
+          ownerName: res.ownerName,
+        })),
+        homeZones: this.homeZones,
+        structures: this.structures
+          .filter((st) => st.kind !== 'gravestone')
+          .map((st) => ({
+            id: st.id,
+            x: st.x,
+            z: st.z,
+            kind: st.kind,
+            complete: st.buildProgress >= 1,
+          })),
+      },
     });
   }
 
   private inspectSurvivorQuiet(id?: string) {
     const s = (id ? this.survivors.find((item) => item.id === id) : null) ?? this.activeSurvivor;
+    const traitLabels = (s.traits ?? [])
+      .map((t) => TRAIT_CATALOG[t]?.name)
+      .filter(Boolean)
+      .join(' · ');
+    const gear: string[] = [];
+    if (s.toolTier >= 2) gear.push('Iron Tools');
+    else if (s.toolTier === 1) gear.push('Stone Tools');
+    if (s.hasSpear) gear.push('Hunting Spear');
+    if (s.hasFurCloak) gear.push('Fur Cloak');
+    if (s.hasMobilityAid) gear.push('Mobility Aid');
+
     const details = [
-      `Foraging Lv.${Math.floor(s.skills.foraging)} · Woodcutting Lv.${Math.floor(s.skills.woodcutting)}`,
-      `Masonry Lv.${Math.floor(s.skills.masonry)} · Architecture Lv.${Math.floor(s.skills.architecture)}`,
-      `Carrying ${s.inventory.wood} Wood · ${s.inventory.stone} Stone · ${s.inventory.food} Food`,
+      `Role: ${s.isLeader ? 'Elected Leader' : JOB_LABELS[s.job ?? 'unassigned']}${traitLabels ? ` · Traits: ${traitLabels}` : ''}`,
+      `Carrying ${s.inventory.wood} Wood · ${s.inventory.stone} Stone · ${s.inventory.ore} Ore · ${s.inventory.food} Food · ${s.inventory.hide} Hide`,
+      `Skills: Forage ${Math.floor(s.skills.foraging)} · Chop ${Math.floor(s.skills.woodcutting)} · Mine ${Math.floor(s.skills.masonry)} · Build ${Math.floor(s.skills.architecture)}`,
     ];
+    if (gear.length > 0) {
+      details.push(`Crafted Gear: ${gear.join(', ')}`);
+    }
     if (s.partnerName) {
       details.push(`Partner: ${s.partnerName} (Shared Homestead)`);
     }
     if (s.ownerName) {
-      details.push(`Added by ${s.ownerName}`);
+      details.push(`Settler of ${s.ownerName}`);
     }
     this.inspected = {
       kind: 'survivor',
       id: s.id,
-      title: `${s.name} · Gen ${s.generation}`,
+      title: `${s.name}${s.isLeader ? ' (Leader)' : ''} · Gen ${s.generation}`,
       subtitle: `${s.stageName} · ${s.actionLabel}`,
       details,
     };
@@ -3657,6 +4081,12 @@ export class HearthvaleEngine {
       entry.rig.disposeCustom();
     }
     this.survivorRigs.clear();
+
+    for (const entry of this.wildlifeRigs.values()) {
+      this.scene.remove(entry.rig.root);
+      entry.rig.disposeCustom();
+    }
+    this.wildlifeRigs.clear();
 
     for (const entry of this.zoneVisuals.values()) {
       this.scene.remove(entry.group);

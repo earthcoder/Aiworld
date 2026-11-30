@@ -17,6 +17,8 @@ export type ResourceKind = 'pine' | 'oak' | 'berries' | 'rock' | 'crate';
 export type StructureKind =
   | 'campfire'
   | 'leanto'
+  | 'workbench'
+  | 'minepit'
   | 'cabin'
   | 'garden'
   | 'shed'
@@ -36,6 +38,9 @@ export type AIActionType =
   | 'eating'
   | 'chopping'
   | 'mining'
+  | 'digging'
+  | 'crafting'
+  | 'hunting'
   | 'gathering_crate'
   | 'building'
   | 'repairing'
@@ -45,9 +50,157 @@ export type AIActionType =
   | 'praying'
   | 'socializing'
   | 'trading'
+  | 'arguing'
+  | 'voting'
   | 'fleeing'
   | 'grieving'
   | 'dead';
+
+export type TraitId =
+  | 'blind'
+  | 'one_legged'
+  | 'frail'
+  | 'master_builder'
+  | 'sharp_eyed'
+  | 'iron_miner'
+  | 'charismatic'
+  | 'hearth_keeper'
+  | 'green_thumb'
+  | 'hot_headed'
+  | 'romantic'
+  | 'stubborn'
+  | 'kind_hearted';
+
+export interface TraitDefinition {
+  id: TraitId;
+  name: string;
+  category: 'challenge' | 'skill' | 'personality';
+  summary: string;
+}
+
+export const TRAIT_CATALOG: Record<TraitId, TraitDefinition> = {
+  blind: {
+    id: 'blind',
+    name: 'Blind',
+    category: 'challenge',
+    summary: 'Slow outdoors & cannot hunt, but gifted at crafting, building & council wisdom.',
+  },
+  one_legged: {
+    id: 'one_legged',
+    name: 'One-Legged',
+    category: 'challenge',
+    summary: 'Walks with a limp & avoids chasing game, but excels at bench crafting & planning.',
+  },
+  frail: {
+    id: 'frail',
+    name: 'Frail',
+    category: 'challenge',
+    summary: 'Tires quickly in cold weather; prefers foraging, hearth-tending & socializing.',
+  },
+  master_builder: {
+    id: 'master_builder',
+    name: 'Master Builder',
+    category: 'skill',
+    summary: '+40% faster construction & tool crafting.',
+  },
+  sharp_eyed: {
+    id: 'sharp_eyed',
+    name: 'Sharp-Eyed',
+    category: 'skill',
+    summary: '+45% hunting wildlife & foraging accuracy; spots wolves early.',
+  },
+  iron_miner: {
+    id: 'iron_miner',
+    name: 'Deep Miner',
+    category: 'skill',
+    summary: '+45% faster digging & quarrying with bonus iron ore.',
+  },
+  charismatic: {
+    id: 'charismatic',
+    name: 'Born Leader',
+    category: 'skill',
+    summary: 'Wins votes easily, assigns jobs well & lifts camp morale.',
+  },
+  hearth_keeper: {
+    id: 'hearth_keeper',
+    name: 'Hearth Keeper',
+    category: 'skill',
+    summary: 'Cold-hardy and devoted to keeping campfires stoked & neighbors fed.',
+  },
+  green_thumb: {
+    id: 'green_thumb',
+    name: 'Green Thumb',
+    category: 'skill',
+    summary: '+45% faster farming & larger berry harvests.',
+  },
+  hot_headed: {
+    id: 'hot_headed',
+    name: 'Hot-Headed',
+    category: 'personality',
+    summary: 'Sparks rivalries & heated arguments, but bravely fights off wolves.',
+  },
+  romantic: {
+    id: 'romantic',
+    name: 'Romantic',
+    category: 'personality',
+    summary: 'Falls in love quickly, shares gifts & loves building family homes.',
+  },
+  stubborn: {
+    id: 'stubborn',
+    name: 'Stubborn',
+    category: 'personality',
+    summary: 'Resists orders from rivals, but works tirelessly once committed.',
+  },
+  kind_hearted: {
+    id: 'kind_hearted',
+    name: 'Kind-Hearted',
+    category: 'personality',
+    summary: 'Shares food & crafts walking aids for blind or injured settlers.',
+  },
+};
+
+export type AIJobRole =
+  | 'unassigned'
+  | 'leader'
+  | 'hunter'
+  | 'miner'
+  | 'builder'
+  | 'forager'
+  | 'caretaker';
+
+export const JOB_LABELS: Record<AIJobRole, string> = {
+  unassigned: 'Survivor',
+  leader: 'Elected Leader',
+  hunter: 'Hunter',
+  miner: 'Miner & Digger',
+  builder: 'Builder & Crafter',
+  forager: 'Forager & Farmer',
+  caretaker: 'Hearth Caretaker',
+};
+
+export type WildlifeKind = 'deer' | 'rabbit' | 'wolf';
+
+export interface WildlifeEntity {
+  id: string;
+  kind: WildlifeKind;
+  x: number;
+  z: number;
+  facing: number;
+  targetX: number;
+  targetZ: number;
+  hp: number;
+  maxHp: number;
+  state: 'wandering' | 'grazing' | 'fleeing' | 'stalking';
+  stateTimer: number;
+  walkCycle: number;
+  alive: boolean;
+}
+
+export interface SquadMemberDraft {
+  name: string;
+  traits: TraitId[];
+  tunicColor: string;
+}
 
 export type PlacementMode = 'none' | 'spawn_agent' | 'claim_zone';
 
@@ -118,6 +271,8 @@ export interface SurvivorInventory {
   wood: number;
   stone: number;
   food: number;
+  ore: number;
+  hide: number;
 }
 
 export interface SurvivorSkills {
@@ -137,9 +292,18 @@ export interface SurvivorState {
   homeZ: number;
   ownerUid: string | null;
   ownerName: string | null;
+  traits: TraitId[];
+  job: AIJobRole;
+  isLeader: boolean;
+  toolTier: number; // 0 = hands, 1 = stone, 2 = iron
+  hasSpear: boolean;
+  hasFurCloak: boolean;
+  hasMobilityAid: boolean;
+  speechText: string | null;
+  speechTimer: number;
   partnerId: string | null;
   partnerName: string | null;
-  relationships: Record<string, number>;
+  relationships: Record<string, number>; // -100 (hate/rivals) to +100 (love/partners)
   socialCooldown: number;
   x: number;
   z: number;
@@ -165,7 +329,7 @@ export interface SurvivorState {
   alive: boolean;
   causeOfDeath: string | null;
   carryVisual: 'none' | 'wood' | 'stone' | 'food';
-  toolVisual: 'none' | 'axe' | 'pickaxe' | 'hammer' | 'torch';
+  toolVisual: 'none' | 'axe' | 'pickaxe' | 'hammer' | 'torch' | 'spear' | 'shovel' | 'cane';
   workSwingPhase: number;
   walkCycle: number;
   hitFlash: number;
@@ -180,7 +344,7 @@ export interface ChronicleEntry {
 }
 
 export interface InspectTarget {
-  kind: 'survivor' | 'structure' | 'resource';
+  kind: 'survivor' | 'structure' | 'resource' | 'wildlife';
   id: string;
   title: string;
   subtitle: string;
@@ -286,7 +450,9 @@ export interface HudMapSurvivorDot {
 }
 
 export interface HudMapData {
-  profile: RealMapProfile;
+  profile?: RealMapProfile | null;
+  worldName: string;
+  playableRadius: number;
   survivorX: number;
   survivorZ: number;
   survivorFacing: number;
@@ -303,6 +469,9 @@ export interface HudSurvivorSummary {
   ownerUid: string | null;
   ownerName: string | null;
   partnerName: string | null;
+  traits: TraitId[];
+  job: AIJobRole;
+  isLeader: boolean;
   actionLabel: string;
   householdId: string;
 }
@@ -320,7 +489,7 @@ export interface HudSnapshot {
   weatherMode: WeatherMode;
   snowCover: number;
   iceCover: number;
-  speed: number; // 0 = Pause, 1 = Live 1:1 Real-Time, 60 = 1m/hr, 600 = 10m/s
+  speed: number; // 0 = Pause, 1 = Live 1:1 Real-Time
   realTimeSynced: boolean;
   locationName: string;
   timeZoneId: string;
@@ -333,6 +502,8 @@ export interface HudSnapshot {
   followSurvivor: boolean;
   muted: boolean;
   selectedSurvivorId: string;
+  leaderId: string | null;
+  leaderName: string | null;
   survivorsSummary: HudSurvivorSummary[];
   homeZones: HomeZone[];
   survivor: {
@@ -341,10 +512,19 @@ export interface HudSnapshot {
     generation: number;
     tunicColor: string;
     householdId: string;
+    traits: TraitId[];
+    job: AIJobRole;
+    isLeader: boolean;
+    toolTier: number;
+    hasSpear: boolean;
+    hasFurCloak: boolean;
+    hasMobilityAid: boolean;
+    speechText: string | null;
     partnerName: string | null;
     ownerUid: string | null;
     ownerName: string | null;
     friendsCount: number;
+    rivalsCount: number;
     alive: boolean;
     causeOfDeath: string | null;
     action: AIActionType;
@@ -365,6 +545,7 @@ export interface HudSnapshot {
     treeCount: number;
     berryCount: number;
     rockCount: number;
+    wildlifeCount: number;
   };
   chronicle: ChronicleEntry[];
   inspected: InspectTarget | null;
@@ -411,6 +592,30 @@ export const STRUCTURE_BLUEPRINTS: Record<StructureKind, StructureBlueprint> = {
     maxCount: 1,
     shelterBonus: 35,
     buildDurationSec: 7200, // ~2.0 hours
+  },
+  workbench: {
+    kind: 'workbench',
+    name: 'Crafting Workbench',
+    wood: 5,
+    stone: 2,
+    maxHp: 85,
+    radius: 1.5,
+    minStage: 0,
+    maxCount: 2,
+    shelterBonus: 0,
+    buildDurationSec: 1200, // ~20 minutes
+  },
+  minepit: {
+    kind: 'minepit',
+    name: 'Dugout Mine Pit',
+    wood: 4,
+    stone: 0,
+    maxHp: 140,
+    radius: 2.0,
+    minStage: 0,
+    maxCount: 2,
+    shelterBonus: 0,
+    buildDurationSec: 2100, // ~35 minutes
   },
   garden: {
     kind: 'garden',
@@ -563,7 +768,7 @@ export type ServerFxEvent =
   | { type: 'meteor_impact'; x: number; z: number; destroyedStructures: { x: number; z: number }[] }
   | { type: 'harvest'; x: number; z: number; kind: ResourceKind; depleted: boolean }
   | { type: 'structure_completed'; x: number; z: number; kind: StructureKind }
-  | { type: 'social'; kind: 'chat' | 'trade' | 'partner' | 'child'; x: number; z: number }
+  | { type: 'social'; kind: 'chat' | 'trade' | 'partner' | 'child' | 'argue' | 'vote'; x: number; z: number }
   | { type: 'zone_denied'; x: number; z: number; ownerName: string }
   | { type: 'sound'; kind: 'chop' | 'mine' | 'build' | 'complete' | 'bless' }
   | { type: 'natural_lightning'; x: number; z: number };
@@ -588,10 +793,12 @@ export interface ServerWorldState {
   locationLocked: boolean;
   coordsSource: 'manual' | 'gps' | 'auto';
   savedCoords: { lat: number; lng: number } | null;
-  liveWeather: LiveWeatherPayload | null;
   mapProfile?: RealMapProfile | null;
+  liveWeather: LiveWeatherPayload | null;
   survivor: SurvivorState;
   survivors: SurvivorState[];
+  wildlife: WildlifeEntity[];
+  leaderId: string | null;
   homeZones: HomeZone[];
   resources: WorldResource[];
   structures: WorldStructure[];

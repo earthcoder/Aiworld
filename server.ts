@@ -570,6 +570,74 @@ async function createServer() {
             );
             break;
           }
+          case 'player:spawnSquad': {
+            if (!wsAuth) {
+              ws.send(
+                JSON.stringify({
+                  type: 'player:actionResult',
+                  action: 'spawnSquad',
+                  ok: false,
+                  error: 'Sign in with Google first to drop your 5-settler squad.',
+                })
+              );
+              break;
+            }
+            const members = Array.isArray(msg.members) ? msg.members : [];
+            const zoneLabel = typeof msg.zoneLabel === 'string' ? msg.zoneLabel : undefined;
+            const zoneColor = typeof msg.zoneColor === 'string' ? msg.zoneColor : undefined;
+            const x = typeof msg.x === 'number' && Number.isFinite(msg.x) ? msg.x : undefined;
+            const z = typeof msg.z === 'number' && Number.isFinite(msg.z) ? msg.z : undefined;
+            const result = worldSim.spawnPlayerSquad({
+              uid: wsAuth.uid,
+              displayName: wsAuth.displayName,
+              members: members as any,
+              zoneLabel,
+              zoneColor,
+              x,
+              z,
+            });
+            ws.send(
+              JSON.stringify({
+                type: 'player:actionResult',
+                action: 'spawnSquad',
+                ok: result.ok,
+                error: result.error,
+                survivorId: result.survivors?.[0]?.id,
+                zone: result.zone,
+              })
+            );
+            break;
+          }
+          case 'player:renameSurvivor': {
+            if (!wsAuth) {
+              ws.send(
+                JSON.stringify({
+                  type: 'player:actionResult',
+                  action: 'renameSurvivor',
+                  ok: false,
+                  error: 'Sign in with Google to rename your settlers.',
+                })
+              );
+              break;
+            }
+            const survivorId = typeof msg.survivorId === 'string' ? msg.survivorId : '';
+            const newName = typeof msg.newName === 'string' ? msg.newName : '';
+            const result = worldSim.renamePlayerSurvivor({
+              uid: wsAuth.uid,
+              survivorId,
+              newName,
+            });
+            ws.send(
+              JSON.stringify({
+                type: 'player:actionResult',
+                action: 'renameSurvivor',
+                ok: result.ok,
+                error: result.error,
+                survivorId: result.survivor?.id,
+              })
+            );
+            break;
+          }
           case 'zone:claim': {
             if (!wsAuth) {
               ws.send(
@@ -598,6 +666,36 @@ async function createServer() {
               JSON.stringify({
                 type: 'player:actionResult',
                 action: 'claimZone',
+                ok: result.ok,
+                error: result.error,
+                zone: result.zone,
+              })
+            );
+            break;
+          }
+          case 'zone:rename': {
+            if (!wsAuth) {
+              ws.send(
+                JSON.stringify({
+                  type: 'player:actionResult',
+                  action: 'renameZone',
+                  ok: false,
+                  error: 'Sign in with Google to rename your tribe.',
+                })
+              );
+              break;
+            }
+            const label = typeof msg.label === 'string' ? msg.label : '';
+            const color = typeof msg.color === 'string' ? msg.color : undefined;
+            const result = worldSim.renameHomeZone({
+              uid: wsAuth.uid,
+              label,
+              color,
+            });
+            ws.send(
+              JSON.stringify({
+                type: 'player:actionResult',
+                action: 'renameZone',
                 ok: result.ok,
                 error: result.error,
                 zone: result.zone,

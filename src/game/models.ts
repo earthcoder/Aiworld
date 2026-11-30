@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { ProceduralTextureSet } from './textures';
-import type { ResourceKind, StructureKind } from './types';
+import type { ResourceKind, StructureKind, TraitId, WildlifeKind } from './types';
 
 export interface SharedMaterialLibrary {
   bark: THREE.MeshStandardMaterial;
@@ -891,6 +891,104 @@ export function buildStructureMesh(kind: StructureKind, mats: SharedMaterialLibr
     crystal.name = 'shrine_crystal';
     crystal.position.y = 1.65;
     g.add(crystal);
+  } else if (kind === 'workbench') {
+    addContactShadow(g, 1.55, mats.contactShadow);
+    // 4 heavy timber legs
+    const legGeo = new THREE.BoxGeometry(0.16, 0.92, 0.16);
+    [
+      [-0.86, -0.44],
+      [0.86, -0.44],
+      [-0.86, 0.44],
+      [0.86, 0.44],
+    ].forEach(([lx, lz]) => {
+      const leg = new THREE.Mesh(legGeo, mats.woodDark);
+      leg.position.set(lx, 0.46, lz);
+      g.add(leg);
+    });
+    // Lower tool shelf
+    const shelf = new THREE.Mesh(new THREE.BoxGeometry(1.74, 0.1, 0.88), mats.wood);
+    shelf.position.set(0, 0.28, 0);
+    g.add(shelf);
+    // Thick crafting tabletop
+    const top = new THREE.Mesh(new THREE.BoxGeometry(2.05, 0.16, 1.15), mats.wood);
+    top.position.set(0, 0.98, 0);
+    g.add(top);
+    // Backboard tool rack
+    const back = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.72, 0.1), mats.woodDark);
+    back.position.set(0, 1.4, -0.52);
+    g.add(back);
+    // Mini iron anvil + vice
+    const anvil = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.24, 0.26), mats.metal);
+    anvil.position.set(-0.55, 1.18, 0.1);
+    g.add(anvil);
+    const vice = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.18, 0.22), mats.stoneDark);
+    vice.position.set(0.72, 1.08, 0.56);
+    g.add(vice);
+    // Hanging brass compass / saw accents on rack
+    const saw = new THREE.Mesh(new THREE.BoxGeometry(0.65, 0.14, 0.04), mats.metal);
+    saw.position.set(0.35, 1.44, -0.44);
+    saw.rotation.z = -0.18;
+    g.add(saw);
+    const mallet = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.24, 6), mats.brass);
+    mallet.rotation.z = Math.PI / 2;
+    mallet.position.set(-0.35, 1.46, -0.44);
+    g.add(mallet);
+  } else if (kind === 'minepit') {
+    addContactShadow(g, 2.35, mats.contactShadow);
+    // Excavated outer earth & stone spoil rim
+    const rimOuter = new THREE.Mesh(new THREE.CylinderGeometry(1.95, 2.25, 0.42, 10), mats.soil);
+    rimOuter.position.y = 0.2;
+    g.add(rimOuter);
+    // Dark recessed pit interior
+    const pitDark = new THREE.Mesh(new THREE.CylinderGeometry(1.38, 1.25, 0.46, 10), mats.stoneDark);
+    pitDark.position.y = 0.22;
+    g.add(pitDark);
+    // Stone boulders piled along rim
+    const rockGeo = new THREE.DodecahedronGeometry(0.34, 0);
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2 + 0.3;
+      const b = new THREE.Mesh(rockGeo, i % 2 === 0 ? mats.stone : mats.stoneDark);
+      b.position.set(Math.cos(a) * 1.72, 0.36, Math.sin(a) * 1.72);
+      b.scale.set(1.1, 0.72, 0.95);
+      g.add(b);
+    }
+    // Gleaming iron ore veins embedded on rim
+    const oreGeo = new THREE.OctahedronGeometry(0.22, 0);
+    [
+      [1.35, 0.48, 0.75],
+      [-1.25, 0.5, -0.82],
+      [0.45, 0.46, -1.42],
+    ].forEach(([ox, oy, oz]) => {
+      const ore = new THREE.Mesh(oreGeo, mats.brass);
+      ore.position.set(ox, oy, oz);
+      ore.rotation.set(0.4, 0.6, 0.2);
+      g.add(ore);
+    });
+    // Timber A-frame hoist posts + crossbeam
+    const postGeo = new THREE.CylinderGeometry(0.1, 0.12, 2.25, 6);
+    const pL = new THREE.Mesh(postGeo, mats.woodDark);
+    pL.position.set(-1.18, 1.18, 0);
+    g.add(pL);
+    const pR = new THREE.Mesh(postGeo, mats.woodDark);
+    pR.position.set(1.18, 1.18, 0);
+    g.add(pR);
+    const beam = new THREE.Mesh(new THREE.BoxGeometry(2.75, 0.18, 0.18), mats.wood);
+    beam.position.set(0, 2.28, 0);
+    g.add(beam);
+    // Hanging mine lantern
+    const lantern = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.12, 0.3, 6), mats.flameInner);
+    lantern.position.set(0, 1.96, 0);
+    g.add(lantern);
+    // Wooden ladder descending into pit
+    const railGeo = new THREE.BoxGeometry(0.08, 1.35, 0.08);
+    const railL = new THREE.Mesh(railGeo, mats.wood);
+    railL.position.set(-0.24, 0.65, 0.92);
+    railL.rotation.x = 0.42;
+    g.add(railL);
+    const railR = new THREE.Mesh(railGeo, mats.wood);
+    railR.position.set(0.24, 0.65, 0.92);
+    railR.rotation.x = 0.42;
+    g.add(railR);
   } else if (kind === 'gravestone') {
     addContactShadow(g, 0.9, mats.contactShadow);
     const mound = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.72, 0.22, 8), mats.soil);
@@ -913,6 +1011,218 @@ export function buildStructureMesh(kind: StructureKind, mats: SharedMaterialLibr
 }
 
 // ============================================================================
+// ARTICULATED COMPOSITE WILDLIFE MODELS (DEER, RABBIT, WOLF)
+// ============================================================================
+
+export interface WildlifeRig {
+  root: THREE.Group;
+  bodyPivot: THREE.Group;
+  legs: THREE.Group[];
+  head: THREE.Group;
+  tail?: THREE.Group;
+  disposeCustom: () => void;
+}
+
+export function buildWildlifeRig(kind: WildlifeKind, mats: SharedMaterialLibrary): WildlifeRig {
+  const root = new THREE.Group();
+  const bodyPivot = new THREE.Group();
+  root.add(bodyPivot);
+  const customMats: THREE.Material[] = [];
+  const legs: THREE.Group[] = [];
+  const head = new THREE.Group();
+  let tail: THREE.Group | undefined;
+
+  const eyeMat = new THREE.MeshStandardMaterial({
+    color: kind === 'wolf' ? '#f5b041' : '#181818',
+    emissive: kind === 'wolf' ? '#e59822' : '#000000',
+    emissiveIntensity: kind === 'wolf' ? 0.55 : 0,
+    roughness: 0.2,
+  });
+  customMats.push(eyeMat);
+
+  if (kind === 'deer') {
+    addContactShadow(root, 0.75, mats.contactShadow);
+    const coat = new THREE.MeshStandardMaterial({ color: '#9c6e44', roughness: 0.88 });
+    const belly = new THREE.MeshStandardMaterial({ color: '#dfd2bc', roughness: 0.9 });
+    customMats.push(coat, belly);
+
+    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.48, 1.15), coat);
+    torso.position.y = 0.86;
+    bodyPivot.add(torso);
+
+    const chest = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.26, 0.88), belly);
+    chest.position.set(0, 0.66, 0);
+    bodyPivot.add(chest);
+
+    const legGeo = new THREE.CylinderGeometry(0.06, 0.045, 0.72, 6);
+    [
+      [-0.18, 0.38],
+      [0.18, 0.38],
+      [-0.18, -0.4],
+      [0.18, -0.4],
+    ].forEach(([lx, lz]) => {
+      const leg = new THREE.Group();
+      leg.position.set(lx, 0.68, lz);
+      const limb = new THREE.Mesh(legGeo, coat);
+      limb.position.y = -0.34;
+      leg.add(limb);
+      bodyPivot.add(leg);
+      legs.push(leg);
+    });
+
+    const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, 0.52, 6), coat);
+    neck.position.set(0, 1.18, 0.48);
+    neck.rotation.x = 0.34;
+    bodyPivot.add(neck);
+
+    head.position.set(0, 1.42, 0.64);
+    const skull = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.24, 0.42), coat);
+    skull.position.z = 0.08;
+    head.add(skull);
+    const eyeGeo = new THREE.SphereGeometry(0.028, 6, 5);
+    const eL = new THREE.Mesh(eyeGeo, eyeMat);
+    eL.position.set(-0.13, 0.04, 0.14);
+    const eR = new THREE.Mesh(eyeGeo, eyeMat);
+    eR.position.set(0.13, 0.04, 0.14);
+    head.add(eL, eR);
+
+    // Branching antlers
+    const antGeo = new THREE.CylinderGeometry(0.02, 0.028, 0.42, 5);
+    [-1, 1].forEach((side) => {
+      const mainA = new THREE.Mesh(antGeo, mats.woodDark);
+      mainA.position.set(side * 0.14, 0.28, -0.02);
+      mainA.rotation.z = -side * 0.42;
+      head.add(mainA);
+      const tine = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.02, 0.22, 5), mats.woodDark);
+      tine.position.set(side * 0.24, 0.36, 0.05);
+      tine.rotation.z = -side * 0.15;
+      tine.rotation.x = 0.35;
+      head.add(tine);
+    });
+    bodyPivot.add(head);
+
+    tail = new THREE.Group();
+    tail.position.set(0, 0.96, -0.58);
+    const bob = new THREE.Mesh(new THREE.SphereGeometry(0.1, 6, 5), belly);
+    tail.add(bob);
+    bodyPivot.add(tail);
+  } else if (kind === 'wolf') {
+    addContactShadow(root, 0.68, mats.contactShadow);
+    const fur = new THREE.MeshStandardMaterial({ color: '#5c626b', roughness: 0.86 });
+    const ruff = new THREE.MeshStandardMaterial({ color: '#3b4047', roughness: 0.9 });
+    const snoutMat = new THREE.MeshStandardMaterial({ color: '#9ca3ad', roughness: 0.85 });
+    customMats.push(fur, ruff, snoutMat);
+
+    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.38, 1.02), fur);
+    torso.position.y = 0.62;
+    bodyPivot.add(torso);
+
+    const mane = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.42, 0.36), ruff);
+    mane.position.set(0, 0.66, 0.34);
+    bodyPivot.add(mane);
+
+    const legGeo = new THREE.CylinderGeometry(0.06, 0.05, 0.5, 6);
+    [
+      [-0.16, 0.34],
+      [0.16, 0.34],
+      [-0.16, -0.34],
+      [0.16, -0.34],
+    ].forEach(([lx, lz]) => {
+      const leg = new THREE.Group();
+      leg.position.set(lx, 0.48, lz);
+      const limb = new THREE.Mesh(legGeo, fur);
+      limb.position.y = -0.24;
+      leg.add(limb);
+      bodyPivot.add(leg);
+      legs.push(leg);
+    });
+
+    head.position.set(0, 0.78, 0.58);
+    const skull = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.28, 0.32), fur);
+    head.add(skull);
+    const snout = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.16, 0.26), snoutMat);
+    snout.position.set(0, -0.04, 0.22);
+    head.add(snout);
+    const earGeo = new THREE.ConeGeometry(0.07, 0.18, 4);
+    [-0.11, 0.11].forEach((ex) => {
+      const ear = new THREE.Mesh(earGeo, ruff);
+      ear.position.set(ex, 0.2, -0.02);
+      head.add(ear);
+    });
+    const eyeGeo = new THREE.SphereGeometry(0.032, 6, 5);
+    const eL = new THREE.Mesh(eyeGeo, eyeMat);
+    eL.position.set(-0.09, 0.04, 0.16);
+    const eR = new THREE.Mesh(eyeGeo, eyeMat);
+    eR.position.set(0.09, 0.04, 0.16);
+    head.add(eL, eR);
+    bodyPivot.add(head);
+
+    tail = new THREE.Group();
+    tail.position.set(0, 0.66, -0.52);
+    const brush = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.04, 0.52, 6), ruff);
+    brush.rotation.x = -0.7;
+    brush.position.set(0, -0.08, -0.2);
+    tail.add(brush);
+    bodyPivot.add(tail);
+  } else {
+    // Rabbit
+    addContactShadow(root, 0.36, mats.contactShadow);
+    const fur = new THREE.MeshStandardMaterial({ color: '#d4cab8', roughness: 0.92 });
+    const earInner = new THREE.MeshStandardMaterial({ color: '#d9a4a0', roughness: 0.85 });
+    customMats.push(fur, earInner);
+
+    const torso = new THREE.Mesh(new THREE.SphereGeometry(0.24, 8, 7), fur);
+    torso.scale.set(0.95, 0.85, 1.25);
+    torso.position.y = 0.24;
+    bodyPivot.add(torso);
+
+    const legGeo = new THREE.BoxGeometry(0.09, 0.12, 0.18);
+    [-0.12, 0.12].forEach((lx) => {
+      const leg = new THREE.Group();
+      leg.position.set(lx, 0.1, -0.08);
+      const foot = new THREE.Mesh(legGeo, fur);
+      foot.position.set(0, -0.04, 0.04);
+      leg.add(foot);
+      bodyPivot.add(leg);
+      legs.push(leg);
+    });
+
+    head.position.set(0, 0.36, 0.24);
+    const skull = new THREE.Mesh(new THREE.SphereGeometry(0.15, 8, 7), fur);
+    head.add(skull);
+    const earGeo = new THREE.BoxGeometry(0.055, 0.24, 0.04);
+    [-0.06, 0.06].forEach((ex) => {
+      const ear = new THREE.Mesh(earGeo, fur);
+      ear.position.set(ex, 0.2, -0.02);
+      ear.rotation.z = ex < 0 ? 0.14 : -0.14;
+      head.add(ear);
+    });
+    const nose = new THREE.Mesh(new THREE.SphereGeometry(0.03, 5, 5), earInner);
+    nose.position.set(0, -0.02, 0.14);
+    head.add(nose);
+    bodyPivot.add(head);
+
+    tail = new THREE.Group();
+    tail.position.set(0, 0.22, -0.3);
+    const puff = new THREE.Mesh(new THREE.SphereGeometry(0.08, 6, 5), mats.clothCream);
+    tail.add(puff);
+    bodyPivot.add(tail);
+  }
+
+  enableShadows(root);
+  return {
+    root,
+    bodyPivot,
+    legs,
+    head,
+    tail,
+    disposeCustom: () => {
+      customMats.forEach((m) => m.dispose());
+    },
+  };
+}
+
+// ============================================================================
 // ARTICULATED COMPOSITE SURVIVOR MODEL
 // ============================================================================
 
@@ -932,12 +1242,69 @@ export interface SurvivorRig {
   toolPick: THREE.Group;
   toolHammer: THREE.Group;
   toolTorch: THREE.Group;
+  toolSpear: THREE.Group;
+  toolShovel: THREE.Group;
+  toolCane: THREE.Group;
   setVisuals: (
     carry: 'none' | 'wood' | 'stone' | 'food',
-    tool: 'none' | 'axe' | 'pickaxe' | 'hammer' | 'torch'
+    tool: 'none' | 'axe' | 'pickaxe' | 'hammer' | 'torch' | 'spear' | 'shovel' | 'cane'
   ) => void;
+  setTraitsAndRole: (opts: {
+    traits: TraitId[];
+    isLeader: boolean;
+    hasFurCloak: boolean;
+    hasMobilityAid: boolean;
+    speechText: string | null;
+  }) => void;
   setSelected: (selected: boolean) => void;
   disposeCustom: () => void;
+}
+
+function drawSpeechBubbleTexture(text: string): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const clean = text.length > 42 ? `${text.slice(0, 40)}…` : text;
+    ctx.font = '600 24px system-ui, -apple-system, sans-serif';
+    const textW = Math.min(460, Math.max(130, ctx.measureText(clean).width + 44));
+    const x = (canvas.width - textW) * 0.5;
+    const y = 18;
+    const h = 68;
+    const r = 18;
+
+    // Rounded speech bubble card
+    ctx.fillStyle = 'rgba(20, 25, 22, 0.92)';
+    ctx.strokeStyle = 'rgba(229, 184, 105, 0.65)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + textW - r, y);
+    ctx.quadraticCurveTo(x + textW, y, x + textW, y + r);
+    ctx.lineTo(x + textW, y + h - r);
+    ctx.quadraticCurveTo(x + textW, y + h, x + textW - r, y + h);
+    ctx.lineTo(canvas.width * 0.5 + 12, y + h);
+    ctx.lineTo(canvas.width * 0.5, y + h + 18);
+    ctx.lineTo(canvas.width * 0.5 - 12, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#f6f3ea';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(clean, canvas.width * 0.5, y + h * 0.5 + 1, textW - 28);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
 }
 
 export function buildSurvivorRig(
@@ -977,19 +1344,27 @@ export function buildSurvivorRig(
   root.add(bodyPivot);
 
   // Legs (pivoted at hip y = 0.56)
-  const makeLeg = (x: number) => {
+  const makeLeg = (x: number, withPegOption = false) => {
     const leg = new THREE.Group();
     leg.position.set(x, 0.56, 0);
     const thigh = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.09, 0.36, 7), mats.leather);
     thigh.position.y = -0.18;
     leg.add(thigh);
     const boot = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.22, 0.28), mats.woodDark);
+    boot.name = 'normal_boot';
     boot.position.set(0, -0.44, 0.04);
     leg.add(boot);
+    if (withPegOption) {
+      const peg = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.032, 0.34, 6), mats.wood);
+      peg.name = 'peg_leg';
+      peg.position.set(0, -0.38, 0);
+      peg.visible = false;
+      leg.add(peg);
+    }
     return leg;
   };
-  const leftLeg = makeLeg(-0.14);
-  const rightLeg = makeLeg(0.14);
+  const leftLeg = makeLeg(-0.14, false);
+  const rightLeg = makeLeg(0.14, true);
   bodyPivot.add(leftLeg, rightLeg);
 
   // Tunic torso + belt + cloak trim
@@ -1009,6 +1384,19 @@ export function buildSurvivorRig(
   scarf.rotation.x = Math.PI / 2;
   scarf.position.y = 1.22;
   bodyPivot.add(scarf);
+
+  // Warm Crafted Fur Cloak mantle (toggled when crafted)
+  const furCloakMat = new THREE.MeshStandardMaterial({ color: '#7a5a42', roughness: 0.96 });
+  const furCloak = new THREE.Group();
+  const cloakShawl = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.42, 0.38, 8), furCloakMat);
+  cloakShawl.position.y = 1.08;
+  furCloak.add(cloakShawl);
+  const cloakTrim = new THREE.Mesh(new THREE.TorusGeometry(0.29, 0.08, 6, 10), mats.clothCream);
+  cloakTrim.rotation.x = Math.PI / 2;
+  cloakTrim.position.y = 1.24;
+  furCloak.add(cloakTrim);
+  furCloak.visible = false;
+  bodyPivot.add(furCloak);
 
   // Backpack + cargo slots
   const pack = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.44, 0.22), mats.leather);
@@ -1031,7 +1419,7 @@ export function buildSurvivorRig(
   carryFood.visible = false;
   bodyPivot.add(carryFood);
 
-  // Head + traveler hat + eyes
+  // Head + traveler hat + eyes + optional blindfold & leader crown
   const head = new THREE.Group();
   head.position.set(0, 1.44, 0);
   const skull = new THREE.Mesh(new THREE.SphereGeometry(0.23, 10, 9), mats.skin);
@@ -1045,6 +1433,15 @@ export function buildSurvivorRig(
   eyeR.position.set(0.08, 0.03, 0.2);
   head.add(eyeL, eyeR);
 
+  // Cloth blindfold for 'blind' trait
+  const blindfold = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.238, 0.238, 0.085, 12),
+    mats.clothCream
+  );
+  blindfold.position.set(0, 0.035, 0.01);
+  blindfold.visible = false;
+  head.add(blindfold);
+
   // Brim hat
   const hatBrim = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.38, 0.05, 10), mats.leather);
   hatBrim.position.y = 0.17;
@@ -1052,6 +1449,19 @@ export function buildSurvivorRig(
   const hatCrown = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.3, 8), tunicMat);
   hatCrown.position.y = 0.33;
   head.add(hatCrown);
+
+  // Elected Valley Leader golden circlet crown
+  const leaderCrown = new THREE.Group();
+  const crownBand = new THREE.Mesh(new THREE.TorusGeometry(0.23, 0.032, 6, 12), mats.brass);
+  crownBand.rotation.x = Math.PI / 2;
+  crownBand.position.y = 0.23;
+  leaderCrown.add(crownBand);
+  const crownGem = new THREE.Mesh(new THREE.OctahedronGeometry(0.065, 0), mats.flameInner);
+  crownGem.position.set(0, 0.28, 0.23);
+  leaderCrown.add(crownGem);
+  leaderCrown.visible = false;
+  head.add(leaderCrown);
+
   bodyPivot.add(head);
 
   // Arms
@@ -1116,11 +1526,57 @@ export function buildSurvivorRig(
   torchFlame.position.y = 0.56;
   toolTorch.add(torchFlame);
 
+  // Hunting Spear
+  const toolSpear = makeToolHolder();
+  const spearShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, 1.35, 5), mats.woodDark);
+  spearShaft.position.y = 0.42;
+  toolSpear.add(spearShaft);
+  const spearTip = new THREE.Mesh(new THREE.ConeGeometry(0.075, 0.26, 5), mats.metal);
+  spearTip.position.y = 1.18;
+  toolSpear.add(spearTip);
+
+  // Digging Shovel
+  const toolShovel = makeToolHolder();
+  const shovelShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 0.85, 5), mats.wood);
+  shovelShaft.position.y = 0.3;
+  toolShovel.add(shovelShaft);
+  const shovelBlade = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.26, 0.04), mats.metal);
+  shovelBlade.position.set(0, 0.78, 0);
+  toolShovel.add(shovelBlade);
+
+  // Walking Cane / Mobility Crutch
+  const toolCane = new THREE.Group();
+  toolCane.position.set(0, -0.44, 0.08);
+  toolCane.visible = false;
+  const caneShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.022, 0.86, 6), mats.wood);
+  caneShaft.position.y = -0.32;
+  toolCane.add(caneShaft);
+  const caneGrip = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.05, 0.06), mats.woodDark);
+  caneGrip.position.set(0, 0.08, 0);
+  toolCane.add(caneGrip);
+  rightArm.add(toolCane);
+
+  // Dynamic overhead Speech Bubble Sprite (updated only when speechText changes)
+  const speechMat = new THREE.SpriteMaterial({
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+  });
+  const speechSprite = new THREE.Sprite(speechMat);
+  speechSprite.position.set(0, 2.52, 0);
+  speechSprite.scale.set(2.9, 0.72, 1);
+  speechSprite.renderOrder = 12;
+  speechSprite.visible = false;
+  root.add(speechSprite);
+
+  let lastSpeechText: string | null = null;
+  let speechTex: THREE.CanvasTexture | null = null;
+
   enableShadows(root);
 
   const setVisuals = (
     carry: 'none' | 'wood' | 'stone' | 'food',
-    tool: 'none' | 'axe' | 'pickaxe' | 'hammer' | 'torch'
+    tool: 'none' | 'axe' | 'pickaxe' | 'hammer' | 'torch' | 'spear' | 'shovel' | 'cane'
   ) => {
     carryWood.visible = carry === 'wood';
     carryStone.visible = carry === 'stone';
@@ -1129,6 +1585,46 @@ export function buildSurvivorRig(
     toolPick.visible = tool === 'pickaxe';
     toolHammer.visible = tool === 'hammer';
     toolTorch.visible = tool === 'torch';
+    toolSpear.visible = tool === 'spear';
+    toolShovel.visible = tool === 'shovel';
+    toolCane.visible = tool === 'cane';
+  };
+
+  const normalRightBoot = rightLeg.getObjectByName('normal_boot');
+  const pegRightLeg = rightLeg.getObjectByName('peg_leg');
+
+  const setTraitsAndRole: SurvivorRig['setTraitsAndRole'] = ({
+    traits,
+    isLeader,
+    hasFurCloak,
+    speechText,
+  }) => {
+    const isBlind = traits.includes('blind');
+    const isOneLegged = traits.includes('one_legged');
+    blindfold.visible = isBlind;
+    eyeL.visible = !isBlind;
+    eyeR.visible = !isBlind;
+    leaderCrown.visible = isLeader;
+    furCloak.visible = hasFurCloak;
+    if (normalRightBoot) normalRightBoot.visible = !isOneLegged;
+    if (pegRightLeg) pegRightLeg.visible = isOneLegged;
+
+    if (speechText !== lastSpeechText) {
+      lastSpeechText = speechText;
+      if (speechTex) {
+        speechTex.dispose();
+        speechTex = null;
+      }
+      if (speechText && speechText.trim().length > 0) {
+        speechTex = drawSpeechBubbleTexture(speechText.trim());
+        speechMat.map = speechTex;
+        speechMat.needsUpdate = true;
+        speechSprite.visible = true;
+      } else {
+        speechMat.map = null;
+        speechSprite.visible = false;
+      }
+    }
   };
 
   return {
@@ -1147,15 +1643,22 @@ export function buildSurvivorRig(
     toolPick,
     toolHammer,
     toolTorch,
+    toolSpear,
+    toolShovel,
+    toolCane,
     setVisuals,
+    setTraitsAndRole,
     setSelected: (selected: boolean) => {
       selectionHalo.visible = selected;
     },
     disposeCustom: () => {
       customTunicMat?.dispose();
+      furCloakMat.dispose();
       eyeMat.dispose();
       haloGeo.dispose();
       haloMat.dispose();
+      speechTex?.dispose();
+      speechMat.dispose();
     },
   };
 }

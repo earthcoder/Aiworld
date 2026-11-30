@@ -85,8 +85,9 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
         </div>
 
         <p className="text-base sm:text-lg text-[#e0dcd0] leading-relaxed mb-8 max-w-md">
-          A living valley synced to your local timezone and real-world weather—where autonomous
-          residents forage, build shelters, trade, form families, and keep living while you are away.
+          A shared real-time survival valley with 10 open clearings for friends and tribes—where
+          autonomous settlers with random traits dig, craft, hunt wildlife, vote for leaders, fall
+          in love, or clash 24/7.
         </p>
 
         <div className="pointer-events-auto flex flex-wrap items-center gap-3">

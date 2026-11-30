@@ -46,9 +46,15 @@ export default function App() {
     engine.setPlayerActionListener((result) => {
       if (result.ok) {
         const msg =
-          result.action === 'spawnSurvivor'
-            ? 'Your AI resident and protected Home Zone have arrived in the valley!'
-            : 'Protected Home Zone updated!';
+          result.action === 'spawnSquad'
+            ? `Your tribe (${result.survivorIds?.length ?? 5} settlers) has founded "${result.zone?.label || 'its zone'}" in Hearthvale Valley!`
+            : result.action === 'renameSurvivor'
+              ? 'Settler name updated!'
+              : result.action === 'renameZone'
+                ? `Tribe renamed to "${result.zone?.label || 'updated'}"!`
+                : result.action === 'spawnSurvivor'
+                  ? 'Your AI resident and protected tribe zone have arrived in the valley!'
+                  : 'Protected tribe zone updated!';
         setActionFeedback({ ok: true, text: msg });
 
         const fbUser = firebaseUserRef.current;
@@ -56,7 +62,10 @@ export default function App() {
           if (result.zone) {
             void mirrorHomeZoneToFirestore(fbUser, result.zone);
           }
-          if (result.action === 'spawnSurvivor' && lastDraftRef.current) {
+          if (
+            (result.action === 'spawnSurvivor' || result.action === 'spawnSquad') &&
+            lastDraftRef.current
+          ) {
             void syncPlayerRecordsToFirestore(fbUser, {
               survivorName: lastDraftRef.current.survivorName,
               tunicColor: lastDraftRef.current.tunicColor,
@@ -261,10 +270,26 @@ export default function App() {
     engineRef.current?.startPlacementMode('spawn_agent', draft);
   };
 
-  const handleAutoSpawn = (draft: PlacementDraft) => {
+  const handleAutoSpawn = (draft: PlacementDraft, x?: number, z?: number) => {
     lastDraftRef.current = draft;
     setActionFeedback(null);
-    const sent = engineRef.current?.requestAutoSpawnSurvivor(draft);
+    const sent = engineRef.current?.requestAutoSpawnSurvivor(draft, x, z);
+    if (!sent) {
+      setActionFeedback({ ok: false, text: 'Waiting for server connection — try again in a moment.' });
+    }
+  };
+
+  const handleRenameSurvivor = (survivorId: string, newName: string) => {
+    setActionFeedback(null);
+    const sent = engineRef.current?.requestRenameSurvivor(survivorId, newName);
+    if (!sent) {
+      setActionFeedback({ ok: false, text: 'Waiting for server connection — try again in a moment.' });
+    }
+  };
+
+  const handleRenameZone = (label: string, color?: string) => {
+    setActionFeedback(null);
+    const sent = engineRef.current?.requestRenameZone(label, color);
     if (!sent) {
       setActionFeedback({ ok: false, text: 'Waiting for server connection — try again in a moment.' });
     }
@@ -347,6 +372,7 @@ export default function App() {
           }}
           onSelectSurvivor={(id) => engineRef.current?.selectSurvivor(id, true)}
           onCycleSurvivor={(delta) => engineRef.current?.cycleSurvivor(delta)}
+          onFocusPosition={(x, z) => engineRef.current?.focusCameraAt(x, z)}
           onCancelPlacement={() => engineRef.current?.cancelPlacementMode()}
           onSelectTool={handleSelectTool}
           onSelectWeather={handleSelectWeather}
@@ -383,9 +409,12 @@ export default function App() {
           onSignOut={handleSignOut}
           onStartSpawnPlacement={handleStartSpawnPlacement}
           onAutoSpawn={handleAutoSpawn}
+          onRenameSurvivor={handleRenameSurvivor}
+          onRenameZone={handleRenameZone}
           onStartZoneClaim={handleStartZoneClaim}
           onFocusSurvivor={(id) => engineRef.current?.selectSurvivor(id, true)}
           onFocusZone={(zone) => engineRef.current?.focusCameraAt(zone.x, zone.z)}
+          onFocusPosition={(x, z) => engineRef.current?.focusCameraAt(x, z)}
           onClose={() => setShowPlayerModal(false)}
         />
       )}

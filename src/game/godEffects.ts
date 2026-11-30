@@ -757,26 +757,34 @@ export class GodToolVfxSystem {
     }
   }
 
-  /** Warm visual sparks when AI residents chat, trade, form a family, or welcome a new member. */
-  public triggerSocialFx(x: number, z: number, kind: 'chat' | 'trade' | 'partner' | 'child') {
+  /** Warm visual sparks when AI residents chat, trade, form a family, argue, or vote for a leader. */
+  public triggerSocialFx(
+    x: number,
+    z: number,
+    kind: 'chat' | 'trade' | 'partner' | 'child' | 'argue' | 'vote'
+  ) {
     const gy = groundHeightAt(x, z);
     const palette =
       kind === 'trade'
         ? { ring: '#fbbf24', start: '#fef3c7', end: '#f59e0b', count: 22 }
         : kind === 'partner' || kind === 'child'
           ? { ring: '#fb7185', start: '#ffe4e6', end: '#f43f5e', count: 34 }
-          : { ring: '#67e8f9', start: '#cffafe', end: '#38bdf8', count: 14 };
+          : kind === 'argue'
+            ? { ring: '#f87171', start: '#fecaca', end: '#dc2626', count: 20 }
+            : kind === 'vote'
+              ? { ring: '#facc15', start: '#fef9c3', end: '#eab308', count: 36 }
+              : { ring: '#67e8f9', start: '#cffafe', end: '#38bdf8', count: 14 };
 
     this.spawnRing(
       x,
       gy + 0.12,
       z,
       0.35,
-      kind === 'partner' || kind === 'child' ? 3.8 : 2.2,
+      kind === 'partner' || kind === 'child' || kind === 'vote' ? 4.0 : 2.3,
       palette.ring,
       0.65,
-      0.85,
-      false
+      0.88,
+      kind === 'argue'
     );
     this.emitGlowBurst({
       x,

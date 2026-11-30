@@ -1,6 +1,6 @@
 import {
+  computeWaterBypassWaypoint,
   findNearestWalkableSpot,
-  getNearestFordPoint,
   isInWater,
   isNearFord,
   isWalkable,
@@ -1541,6 +1541,45 @@ export function stepWildlifeAI(
  * @param simDt Simulated real-world seconds elapsed this tick (1x Live = real seconds; 60x = 60x faster)
  * @param visualDt Unscaled visual seconds for smooth limb/tool animations
  */
+interface SettlerNavTracker {
+  anchorX: number;
+  anchorZ: number;
+  stuckSec: number;
+  detourX: number | null;
+  detourZ: number | null;
+  detourTimer: number;
+}
+
+const settlerNavTrackers = new Map<string, SettlerNavTracker>();
+
+function getNavTracker(s: SurvivorState): SettlerNavTracker {
+  let tr = settlerNavTrackers.get(s.id);
+  if (!tr) {
+    tr = {
+      anchorX: s.x,
+      anchorZ: s.z,
+      stuckSec: 0,
+      detourX: null,
+      detourZ: null,
+      detourTimer: 0,
+    };
+    settlerNavTrackers.set(s.id, tr);
+  }
+  return tr;
+}
+
+function resetNavTracker(s: SurvivorState) {
+  const tr = settlerNavTrackers.get(s.id);
+  if (tr) {
+    tr.anchorX = s.x;
+    tr.anchorZ = s.z;
+    tr.stuckSec = 0;
+    tr.detourX = null;
+    tr.detourZ = null;
+    tr.detourTimer = 0;
+  }
+}
+
 export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldContext) {
   const s = ctx.survivor;
   if (!s.alive) return;
@@ -1576,6 +1615,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       s.targetZ = dry.z;
       s.action = 'idle';
       s.decisionCooldown = 0.5;
+      resetNavTracker(s);
     }
   }
 
@@ -1583,7 +1623,8 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
   if (!ctx.isOfflineCatchup && s.action !== 'sleeping') {
     let pushX = 0;
     let pushZ = 0;
-    const minPersonalSpace = 1.28;
+    // Allow tighter shoulder-to-shoulder passing on stone river fords so crowds never jam a crossing
+    const minPersonalSpace = isNearFord(s.x, s.z) ? 0.86 : 1.18;
     for (const other of ctx.allSurvivors) {
       if (other.id === s.id || !other.alive || other.action === 'sleeping') continue;
       const dx = s.x - other.x;
@@ -1604,12 +1645,27 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     }
     const pushMag = Math.hypot(pushX, pushZ);
     if (pushMag > 0.01) {
-      const nudge = Math.min(0.45, Math.max(0.08, pushMag) * Math.min(0.35, visualDt * 2.8));
-      const nx = s.x + (pushX / pushMag) * nudge;
-      const nz = s.z + (pushZ / pushMag) * nudge;
+      const nudge = Math.min(0.4, Math.max(0.06, pushMag) * Math.min(0.32, visualDt * 2.5));
+      const ux = pushX / pushMag;
+      const uz = pushZ / pushMag;
+      const nx = s.x + ux * nudge;
+      const nz = s.z + uz * nudge;
       if (isWalkable(nx, nz)) {
         s.x = nx;
         s.z = nz;
+      } else {
+        // Slide sideways along narrow corridors instead of stalling against a riverbank
+        const sx1 = s.x - uz * nudge;
+        const sz1 = s.z + ux * nudge;
+        const sx2 = s.x + uz * nudge;
+        const sz2 = s.z - ux * nudge;
+        if (isWalkable(sx1, sz1)) {
+          s.x = sx1;
+          s.z = sz1;
+        } else if (isWalkable(sx2, sz2)) {
+          s.x = sx2;
+          s.z = sz2;
+        }
       }
     }
   }
@@ -2069,6 +2125,69 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
                   : 0.95;
 
   if (distToTarget > arrivalRadius) {
+    // If destination is a raw point sitting in water/unwalkable terrain, snap it to nearest dry bank
+    if (!ctx.isOfflineCatchup && !s.targetEntityId && !isWalkable(s.targetX, s.targetZ)) {
+      const dryTarget = findNearestWalkableSpot(s.targetX, s.targetZ, 8);
+      s.targetX = dryTarget.x;
+      s.targetZ = dryTarget.z;
+    }
+
+    const nav = getNavTracker(s);
+    if (!ctx.isOfflineCatchup) {
+      if (dist2D(s.x, s.z, nav.anchorX, nav.anchorZ) >= 0.75) {
+        nav.anchorX = s.x;
+        nav.anchorZ = s.z;
+        nav.stuckSec = 0;
+      } else {
+        nav.stuckSec += Math.min(0.5, visualDt);
+      }
+
+      if (nav.detourTimer > 0) {
+        nav.detourTimer = Math.max(0, nav.detourTimer - visualDt);
+        if (
+          nav.detourTimer <= 0 ||
+          (nav.detourX !== null &&
+            nav.detourZ !== null &&
+            dist2D(s.x, s.z, nav.detourX, nav.detourZ) < 1.35)
+        ) {
+          nav.detourX = null;
+          nav.detourZ = null;
+          nav.detourTimer = 0;
+        }
+      }
+
+      // First unstuck stage (> 2.2s stalled): pick a clean tangent dry detour to peel away from crowds/obstacles
+      if (nav.stuckSec > 2.2 && nav.detourX === null) {
+        const toTargetAngle = Math.atan2(s.targetZ - s.z, s.targetX - s.x);
+        const turnChoices = [1.3, -1.3, 2.0, -2.0, 2.65, -2.65];
+        for (const off of turnChoices) {
+          const a = toTargetAngle + off;
+          const cx = s.x + Math.cos(a) * 4.6;
+          const cz = s.z + Math.sin(a) * 4.6;
+          if (isWalkable(cx, cz) && !segmentCrossesWater(s.x, s.z, cx, cz)) {
+            nav.detourX = cx;
+            nav.detourZ = cz;
+            nav.detourTimer = 2.2;
+            break;
+          }
+        }
+      }
+
+      // Final unstuck stage (> 5.0s stalled): abandon the unreachable target cleanly so no settler ever freezes
+      if (nav.stuckSec > 5.0) {
+        resetNavTracker(s);
+        if (s.aiDirective) {
+          s.aiDirective = null;
+        }
+        s.action = 'idle';
+        s.targetEntityId = null;
+        s.targetX = s.x;
+        s.targetZ = s.z;
+        s.decisionCooldown = 0.35;
+        return;
+      }
+    }
+
     let baseSpeed =
       s.action === 'fleeing'
         ? 5.2
@@ -2092,14 +2211,21 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     if (isFrail) baseSpeed *= 0.88;
     if (hasTrait(s, 'sharp_eyed')) baseSpeed *= 1.08;
 
-    // If a straight line to target crosses the river/lake, steer toward the nearest dry stone ford first
+    // Choose intermediate navigation waypoint: active unstuck detour -> clean dry ford/shoreline bypass -> direct target
     let navX = s.targetX;
     let navZ = s.targetZ;
-    if (!ctx.isOfflineCatchup && distToTarget > 3.0 && segmentCrossesWater(s.x, s.z, s.targetX, s.targetZ)) {
-      const ford = getNearestFordPoint(s.x, s.z);
-      if (dist2D(s.x, s.z, ford.x, ford.z) > 2.4) {
-        navX = ford.x;
-        navZ = ford.z;
+    if (!ctx.isOfflineCatchup && nav.detourX !== null && nav.detourZ !== null) {
+      navX = nav.detourX;
+      navZ = nav.detourZ;
+    } else if (
+      !ctx.isOfflineCatchup &&
+      distToTarget > 3.0 &&
+      segmentCrossesWater(s.x, s.z, s.targetX, s.targetZ)
+    ) {
+      const bypass = computeWaterBypassWaypoint(s.x, s.z, s.targetX, s.targetZ);
+      if (bypass && dist2D(s.x, s.z, bypass.x, bypass.z) > 1.2) {
+        navX = bypass.x;
+        navZ = bypass.z;
       }
     }
 
@@ -2108,19 +2234,28 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     let dx = (navX - s.x) / navDist;
     let dz = (navZ - s.z) / navDist;
 
-    // Gentle peer-avoidance steering while walking so settlers step smoothly around each other
+    // Smooth peer-avoidance with right-hand-rule lateral sidestep so walking settlers pass cleanly instead of deadlocking
     if (!ctx.isOfflineCatchup) {
       let steerX = 0;
       let steerZ = 0;
+      const avoidRadius = isNearFord(s.x, s.z) ? 1.15 : 1.55;
       for (const other of ctx.allSurvivors) {
         if (other.id === s.id || !other.alive || other.id === s.targetEntityId) continue;
         const odx = s.x - other.x;
         const odz = s.z - other.z;
         const od = Math.hypot(odx, odz);
-        if (od > 0.05 && od < 1.65) {
-          const w = (1.65 - od) / 1.65;
-          steerX += (odx / od) * w * 0.65;
-          steerZ += (odz / od) * w * 0.65;
+        if (od > 0.05 && od < avoidRadius) {
+          const w = (avoidRadius - od) / avoidRadius;
+          // Dot product: > 0 means the other settler is ahead of us
+          const ahead = -(odx * dx + odz * dz) / od;
+          if (ahead > -0.1) {
+            // Sidestep laterally (right-hand rule) so two settlers approaching head-on pass on opposite sides
+            steerX += -dz * w * 0.72 + (odx / od) * w * 0.35;
+            steerZ += dx * w * 0.72 + (odz / od) * w * 0.35;
+          } else {
+            steerX += (odx / od) * w * 0.35;
+            steerZ += (odz / od) * w * 0.35;
+          }
         }
       }
       if (steerX !== 0 || steerZ !== 0) {
@@ -2179,6 +2314,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
         }
       }
       if (!stepped) {
+        resetNavTracker(s);
         s.decisionCooldown = 0.4;
         s.action = 'idle';
         s.targetEntityId = null;
@@ -2212,10 +2348,14 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
         }
         s.action = 'idle';
         s.decisionCooldown = 0.6;
+        resetNavTracker(s);
       }
     }
     return;
   }
+
+  // Arrived at target — clear any walking stuck timer
+  resetNavTracker(s);
 
   // =========================================================================
   // 3. EXECUTING CURRENT ARRIVED ACTION

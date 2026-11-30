@@ -751,6 +751,13 @@ async function createServer() {
             worldSim.resetWorld();
             break;
           }
+          case 'brain:think': {
+            const survivorId = typeof msg.survivorId === 'string' ? msg.survivorId : '';
+            if (survivorId) {
+              worldSim.requestSettlerThought(survivorId);
+            }
+            break;
+          }
           case 'world:setLocationLock': {
             if (typeof msg.locked === 'boolean') {
               worldSim.setLocationLocked(msg.locked);

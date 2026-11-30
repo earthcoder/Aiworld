@@ -1260,10 +1260,47 @@ export interface SurvivorRig {
     isLeader: boolean;
     hasFurCloak: boolean;
     hasMobilityAid: boolean;
+    isStreaking?: boolean;
     speechText: string | null;
   }) => void;
   setSelected: (selected: boolean) => void;
   disposeCustom: () => void;
+}
+
+function drawCensorMosaicTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 96;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const cols = 6;
+    const rows = 8;
+    const cellW = canvas.width / cols;
+    const cellH = canvas.height / rows;
+    const palette = [
+      'rgba(232, 198, 166, 0.96)',
+      'rgba(214, 175, 140, 0.96)',
+      'rgba(242, 214, 186, 0.95)',
+      'rgba(196, 154, 118, 0.96)',
+      'rgba(225, 189, 156, 0.95)',
+    ];
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        // Soft rounded silhouette by skipping outermost corners
+        if ((r === 0 || r === rows - 1) && (c === 0 || c === cols - 1)) continue;
+        const idx = (r * 7 + c * 3) % palette.length;
+        ctx.fillStyle = palette[idx];
+        ctx.fillRect(c * cellW, r * cellH, cellW + 0.5, cellH + 0.5);
+      }
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  tex.needsUpdate = true;
+  return tex;
 }
 
 function drawSpeechBubbleTexture(text: string): THREE.CanvasTexture {
@@ -1393,10 +1430,14 @@ export function buildSurvivorRig(
       peg.visible = false;
       leg.add(peg);
     }
-    return leg;
+    return { leg, thigh };
   };
-  const leftLeg = makeLeg(-0.14, false);
-  const rightLeg = makeLeg(0.14, true);
+  const leftLegBuilt = makeLeg(-0.14, false);
+  const rightLegBuilt = makeLeg(0.14, true);
+  const leftLeg = leftLegBuilt.leg;
+  const rightLeg = rightLegBuilt.leg;
+  const leftThigh = leftLegBuilt.thigh;
+  const rightThigh = rightLegBuilt.thigh;
   bodyPivot.add(leftLeg, rightLeg);
 
   // Tunic torso + belt + cloak trim
@@ -1516,14 +1557,16 @@ export function buildSurvivorRig(
     }
   }
 
-  // Customizable Headgear Styles
+  // Customizable Headgear Styles (grouped so streaking hides headgear cleanly)
+  const hatGroup = new THREE.Group();
+  head.add(hatGroup);
   if (hatStyle === 'explorer') {
     const hatBrim = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.38, 0.05, 10), mats.leather);
     hatBrim.position.y = 0.17;
-    head.add(hatBrim);
+    hatGroup.add(hatBrim);
     const hatCrown = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.3, 8), tunicMat);
     hatCrown.position.y = 0.33;
-    head.add(hatCrown);
+    hatGroup.add(hatCrown);
   } else if (hatStyle === 'beanie') {
     const beanie = new THREE.Mesh(
       new THREE.SphereGeometry(0.255, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.56),
@@ -1535,7 +1578,7 @@ export function buildSurvivorRig(
     cuff.position.y = 0.11;
     const pom = new THREE.Mesh(new THREE.SphereGeometry(0.065, 7, 6), mats.clothCream);
     pom.position.y = 0.32;
-    head.add(beanie, cuff, pom);
+    hatGroup.add(beanie, cuff, pom);
   } else if (hatStyle === 'hood') {
     const hoodDome = new THREE.Mesh(
       new THREE.SphereGeometry(0.285, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.72),
@@ -1545,11 +1588,11 @@ export function buildSurvivorRig(
     const hoodTip = new THREE.Mesh(new THREE.ConeGeometry(0.14, 0.24, 7), tunicMat);
     hoodTip.rotation.x = -Math.PI * 0.45;
     hoodTip.position.set(0, 0.1, -0.26);
-    head.add(hoodDome, hoodTip);
+    hatGroup.add(hoodDome, hoodTip);
   } else if (hatStyle === 'headband') {
     const band = new THREE.Mesh(new THREE.CylinderGeometry(0.248, 0.248, 0.06, 12), tunicMat);
     band.position.y = 0.11;
-    head.add(band);
+    hatGroup.add(band);
   }
 
   // Elected Valley Leader golden circlet crown
@@ -1576,11 +1619,30 @@ export function buildSurvivorRig(
     const hand = new THREE.Mesh(new THREE.SphereGeometry(0.075, 7, 6), skinMat);
     hand.position.y = -0.44;
     arm.add(hand);
-    return arm;
+    return { arm, sleeve };
   };
-  const leftArm = makeArm(-0.32);
-  const rightArm = makeArm(0.32);
+  const leftArmBuilt = makeArm(-0.32);
+  const rightArmBuilt = makeArm(0.32);
+  const leftArm = leftArmBuilt.arm;
+  const rightArm = rightArmBuilt.arm;
+  const leftSleeve = leftArmBuilt.sleeve;
+  const rightSleeve = rightArmBuilt.sleeve;
   bodyPivot.add(leftArm, rightArm);
+
+  // Classic Sims-style pixelated modesty mosaic sprite when streaking
+  const censorTex = drawCensorMosaicTexture();
+  const censorMat = new THREE.SpriteMaterial({
+    map: censorTex,
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+  });
+  const censorMosaic = new THREE.Sprite(censorMat);
+  censorMosaic.position.set(0, 0.8, 0);
+  censorMosaic.scale.set(0.84, 0.92, 1);
+  censorMosaic.renderOrder = 6;
+  censorMosaic.visible = false;
+  bodyPivot.add(censorMosaic);
 
   // Handheld Tools attached to rightArm hand
   const makeToolHolder = () => {
@@ -1694,22 +1756,40 @@ export function buildSurvivorRig(
 
   const normalRightBoot = rightLeg.getObjectByName('normal_boot');
   const pegRightLeg = rightLeg.getObjectByName('peg_leg');
+  let lastStreaking = false;
 
   const setTraitsAndRole: SurvivorRig['setTraitsAndRole'] = ({
     traits,
     isLeader,
     hasFurCloak,
+    isStreaking,
     speechText,
   }) => {
+    const streaking = Boolean(isStreaking);
     const isBlind = traits.includes('blind');
     const isOneLegged = traits.includes('one_legged');
     blindfold.visible = isBlind;
     eyeL.visible = !isBlind;
     eyeR.visible = !isBlind;
     leaderCrown.visible = isLeader;
-    furCloak.visible = hasFurCloak;
+    furCloak.visible = hasFurCloak && !streaking;
     if (normalRightBoot) normalRightBoot.visible = !isOneLegged;
     if (pegRightLeg) pegRightLeg.visible = isOneLegged;
+
+    if (streaking !== lastStreaking) {
+      lastStreaking = streaking;
+      torso.material = streaking ? skinMat : tunicMat;
+      leftSleeve.material = streaking ? skinMat : tunicMat;
+      rightSleeve.material = streaking ? skinMat : tunicMat;
+      leftThigh.material = streaking ? skinMat : mats.leather;
+      rightThigh.material = streaking ? skinMat : mats.leather;
+      belt.visible = !streaking;
+      buckle.visible = !streaking;
+      scarf.visible = !streaking;
+      pack.visible = !streaking;
+      hatGroup.visible = !streaking;
+      censorMosaic.visible = streaking;
+    }
 
     if (speechText !== lastSpeechText) {
       lastSpeechText = speechText;
@@ -1761,6 +1841,8 @@ export function buildSurvivorRig(
       haloMat.dispose();
       speechTex?.dispose();
       speechMat.dispose();
+      censorTex.dispose();
+      censorMat.dispose();
     },
   };
 }

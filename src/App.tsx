@@ -406,6 +406,7 @@ export default function App() {
           onReincarnate={() => engineRef.current?.reincarnateSurvivor()}
           onResetWorld={() => engineRef.current?.resetWorld()}
           onCloseInspect={() => engineRef.current?.clearInspect()}
+          onRequestThought={(id) => engineRef.current?.requestSettlerThought(id)}
           onRefreshLocation={() =>
             engineRef.current
               ? engineRef.current.detectLocationAndWeather(true)

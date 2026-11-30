@@ -3,6 +3,7 @@ import {
   Activity,
   BookOpen,
   Box,
+  Brain,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -16,8 +17,6 @@ import {
   Flame,
   Hammer,
   Heart,
-  LocateFixed,
-  Lock,
   Map as MapIcon,
   MapPin,
   Mountain,
@@ -33,7 +32,6 @@ import {
   Sun,
   Swords,
   Trees,
-  Unlock,
   Users,
   Volume2,
   VolumeX,
@@ -44,6 +42,7 @@ import {
   JOB_LABELS,
   TRAIT_CATALOG,
   type AuthUserInfo,
+  type BrainFocus,
   type GodTool,
   type HudSnapshot,
   type WeatherMode,
@@ -75,10 +74,29 @@ interface HudOverlayProps {
   onReincarnate: () => void;
   onResetWorld: () => void;
   onCloseInspect: () => void;
+  onRequestThought: (survivorId: string) => void;
   onRefreshLocation: () => Promise<{ ok: boolean; message: string } | undefined>;
   onSearchLocation: (city: string) => Promise<{ ok: boolean; message: string } | undefined>;
   onToggleLocationLock: (locked: boolean) => void;
 }
+
+const FOCUS_LABELS: Record<BrainFocus, string> = {
+  forage: 'Foraging',
+  chop: 'Woodcutting',
+  mine: 'Mining & Digging',
+  build: 'Building',
+  craft: 'Crafting',
+  hunt: 'Hunting',
+  socialize: 'Socializing',
+  explore: 'Exploring',
+  rest: 'Resting',
+  stoke_fire: 'Tending Hearth',
+  dance: 'Dancing',
+  streak: 'Streaking',
+  dress: 'Getting Dressed',
+  heckle: 'Heckling',
+  slack_off: 'Slacking Off',
+};
 
 const TOOL_ITEMS: {
   id: GodTool;
@@ -143,8 +161,18 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
   onReincarnate,
   onResetWorld,
   onCloseInspect,
+  onRequestThought,
 }) => {
   const [showChronicle, setShowChronicle] = useState(false);
+  const [showMind, setShowMind] = useState(false);
+  const [thinkingCooldown, setThinkingCooldown] = useState(false);
+
+  const handleReflectNow = () => {
+    if (!hud.survivor || thinkingCooldown) return;
+    onRequestThought(hud.survivor.id);
+    setThinkingCooldown(true);
+    window.setTimeout(() => setThinkingCooldown(false), 8000);
+  };
 
   const weatherLabel =
     hud.weather === 'clear'
@@ -273,10 +301,23 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                 <span className="text-xs text-[#9c998d]" aria-hidden="true">·</span>
                 <span className="text-xs text-[#d6d2c6] truncate">{s.actionLabel}</span>
               </div>
+              <button
+                type="button"
+                onClick={() => setShowMind((v) => !v)}
+                title="View Personality, Goals & Memory Journal"
+                className={`flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer shrink-0 ${
+                  showMind
+                    ? 'bg-[#e5a94c] text-[#151410]'
+                    : 'bg-[#232a26] hover:bg-[#313b35] text-[#d6d2c6]'
+                }`}
+              >
+                <Brain className="w-3 h-3 shrink-0" />
+                <span>Mind</span>
+              </button>
             </div>
 
             {/* Traits & Crafted Gear (Unboxed, clean ·-separated text) */}
-            {(s.traits?.length > 0 || s.toolTier > 0 || s.hasSpear || s.hasFurCloak || s.hasMobilityAid) && (
+            {(s.traits?.length > 0 || s.toolTier > 0 || s.hasSpear || s.hasFurCloak || s.hasMobilityAid || s.isStreaking) && (
               <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] mb-1">
                 {(s.traits ?? []).map((t, idx) => {
                   const info = TRAIT_CATALOG[t];
@@ -308,6 +349,12 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                         .filter(Boolean)
                         .join(', ')}
                     </span>
+                  </>
+                )}
+                {s.isStreaking && (
+                  <>
+                    <span className="text-[#6f6d65]" aria-hidden="true">·</span>
+                    <span className="text-[#f5b971] font-medium">Streaking</span>
                   </>
                 )}
               </div>
@@ -346,13 +393,21 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
             )}
 
             {/* Live Speech or Autonomous Thought line */}
-            <p className="text-xs leading-snug line-clamp-1 mb-2">
+            <p className="text-xs leading-snug line-clamp-1 mb-1">
               {s.speechText ? (
                 <span className="text-[#f4e2b8]">“{s.speechText}”</span>
               ) : (
                 <span className="text-[#a9a69a]">“{s.thought}”</span>
               )}
             </p>
+
+            {/* Personal Goal & Current Focus */}
+            {s.personalGoal && (
+              <p className="text-[11px] text-[#9eb8a6] leading-snug line-clamp-1 mb-2">
+                {s.aiFocus ? `${FOCUS_LABELS[s.aiFocus]} · ` : ''}
+                Goal: {s.personalGoal}
+              </p>
+            )}
 
             {/* Active Real-Time Construction Progress (Shown only when building) */}
             {hud.activeBuildStatus && (
@@ -449,10 +504,152 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
       )}
 
       {/* ====================================================================
-          OPTIONAL COMPACT CLIMATE / INSPECT / CHRONICLE DRAWER (Above dock)
+          OPTIONAL COMPACT CLIMATE / MIND / INSPECT / CHRONICLE DRAWER
           ==================================================================== */}
-      {(showClimate || hud.inspected || showChronicle) && !dockHidden && (
-        <div className="pointer-events-auto fixed bottom-[92px] left-1/2 -translate-x-1/2 w-[min(860px,94vw)] flex flex-col gap-2 items-center">
+      {(showClimate || hud.inspected || showChronicle || (showMind && s)) && !dockHidden && (
+        <div className="pointer-events-auto fixed bottom-[92px] left-1/2 -translate-x-1/2 w-[min(880px,94vw)] flex flex-col gap-2 items-center">
+          {showMind && s && (
+            <div className="w-full rounded-xl bg-[#131715]/95 border border-[#f3f1ea]/16 px-4 py-3 text-xs text-[#e7e3d8]">
+              <div className="flex items-center justify-between gap-2 pb-2 mb-2.5 border-b border-[#f3f1ea]/10">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Brain className="w-4 h-4 text-[#e5b869] shrink-0" />
+                  <span
+                    className="font-semibold text-sm text-[#f7f4ec] truncate"
+                    style={{ fontFamily: 'var(--font-display)' }}
+                  >
+                    {s.name}
+                    {s.nickname ? ` “${s.nickname}”` : ''} — Mind & Memories
+                  </span>
+                  {s.aiFocus && (
+                    <span className="text-[11px] text-[#9ee0b1] font-mono shrink-0">
+                      Focus: {FOCUS_LABELS[s.aiFocus]}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {hud.brainStatus?.enabled && s.alive && (
+                    <button
+                      type="button"
+                      disabled={thinkingCooldown}
+                      onClick={handleReflectNow}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                        thinkingCooldown
+                          ? 'bg-[#252c28] text-[#8d8a80] cursor-not-allowed'
+                          : 'bg-[#e5a94c] hover:bg-[#eeb863] text-[#151410] cursor-pointer'
+                      }`}
+                    >
+                      {thinkingCooldown ? 'Reflecting…' : 'Reflect Now'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowMind(false)}
+                    aria-label="Close mind panel"
+                    className="p-1 rounded-md text-[#a9a69a] hover:text-white hover:bg-white/10 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {hud.brainStatus && (!hud.brainStatus.enabled || hud.brainStatus.lastError) && (
+                <div className="mb-2.5 px-2.5 py-1.5 rounded-lg bg-[#241d15] border border-[#e5a94c]/30 text-[11px] text-[#e7c58a]">
+                  {!hud.brainStatus.enabled
+                    ? 'Deep mind reflections are inactive on this server — settlers are running on survival instincts.'
+                    : hud.brainStatus.lastError}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {/* Left: Personality, Goal & Opinions of Others */}
+                <div className="space-y-2.5">
+                  <div>
+                    <div className="text-[10px] uppercase tracking-wider text-[#9c998d] mb-0.5">
+                      Personality
+                    </div>
+                    <p className="text-[#e7e3d8] leading-snug">{s.personalitySummary}</p>
+                    {(s.childhood || s.adulthood) && (
+                      <p className="text-[11px] text-[#9c998d] mt-0.5">
+                        Background: {[s.childhood, s.adulthood].filter(Boolean).join(' · ')}
+                      </p>
+                    )}
+                  </div>
+
+                  <div>
+                    <div className="text-[10px] uppercase tracking-wider text-[#9c998d] mb-0.5">
+                      Personal Goal
+                    </div>
+                    <p className="text-[#9ee0b1] leading-snug">{s.personalGoal}</p>
+                  </div>
+
+                  <div>
+                    <div className="text-[10px] uppercase tracking-wider text-[#9c998d] mb-1">
+                      Opinions of Neighbors
+                    </div>
+                    {s.opinions.length === 0 ? (
+                      <p className="text-[#8e8b80] italic">
+                        Has not formed strong opinions of anyone yet.
+                      </p>
+                    ) : (
+                      <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
+                        {s.opinions.map((op) => (
+                          <div key={op.id} className="leading-snug">
+                            <span className="font-medium text-[#f3f1ea]">{op.name}</span>{' '}
+                            <span
+                              className={`font-mono tabular-nums text-[11px] ${
+                                op.score >= 25
+                                  ? 'text-[#7fd49c]'
+                                  : op.score <= -20
+                                    ? 'text-[#ef857d]'
+                                    : 'text-[#b5b2a6]'
+                              }`}
+                            >
+                              ({op.score >= 0 ? `+${op.score}` : op.score})
+                            </span>
+                            <span className="text-[#c4c0b4]"> — “{op.note}”</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Right: Memory Journal */}
+                <div>
+                  <div className="text-[10px] uppercase tracking-wider text-[#9c998d] mb-1">
+                    Memory Journal ({s.memories.length})
+                  </div>
+                  {s.memories.length === 0 ? (
+                    <p className="text-[#8e8b80] italic">
+                      Fresh arrival — memories of talks and milestones will appear here as life unfolds.
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                      {s.memories.map((m, idx) => (
+                        <div key={`${m.day}-${m.timeStr}-${idx}`} className="flex gap-2 leading-snug">
+                          <span className="font-mono tabular-nums text-[11px] text-[#8e8b80] shrink-0">
+                            D{m.day} {m.timeStr}
+                          </span>
+                          <span
+                            className={
+                              m.sentiment === 'positive'
+                                ? 'text-[#9ee0b1]'
+                                : m.sentiment === 'negative'
+                                  ? 'text-[#f0a39c]'
+                                  : 'text-[#dad6cb]'
+                            }
+                          >
+                            {m.summary}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
           {(hud.inspected || showChronicle) && (
             <div className="w-full flex flex-col sm:flex-row gap-2.5 justify-center">
               {hud.inspected && (

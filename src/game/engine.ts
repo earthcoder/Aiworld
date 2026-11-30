@@ -36,11 +36,13 @@ import {
   JOB_LABELS,
   STRUCTURE_BLUEPRINTS,
   TRAIT_CATALOG,
+  type BrainStatus,
   type ChronicleEntry,
   type ClimateForecastPoint,
   type GamePhase,
   type GodTool,
   type HomeZone,
+  type HudSettlerOpinion,
   type HudSnapshot,
   type InspectTarget,
   type LiveWeatherPayload,
@@ -298,6 +300,7 @@ export class HearthvaleEngine {
   private selectedSurvivorId = '';
   private homeZones: HomeZone[] = [];
   private chronicle: ChronicleEntry[] = [];
+  private brainStatus: BrainStatus | null = null;
   private inspected: InspectTarget | null = null;
 
   // Juice / Loop Timers & 24/7 Server WebSocket Sync + Firebase Auth Session
@@ -979,6 +982,7 @@ export class HearthvaleEngine {
     this.savedCoords = state.savedCoords;
     this.liveWeather = state.liveWeather;
     this.chronicle = state.chronicle;
+    this.brainStatus = state.brainStatus ?? null;
     this.homeZones = Array.isArray(state.homeZones) ? state.homeZones : [];
 
     const prevAnyAlive = this.survivors.some((s) => s.alive);
@@ -2014,6 +2018,11 @@ export class HearthvaleEngine {
   public requestDisbandTribe(): boolean {
     this.sound.unlock();
     return this.sendToServer({ type: 'player:disbandTribe' });
+  }
+
+  public requestSettlerThought(survivorId: string): boolean {
+    if (!survivorId) return false;
+    return this.sendToServer({ type: 'brain:think', survivorId });
   }
 
   public startGame() {
@@ -3169,6 +3178,7 @@ export class HearthvaleEngine {
         isLeader: Boolean(s.isLeader),
         hasFurCloak: Boolean(s.hasFurCloak),
         hasMobilityAid: Boolean(s.hasMobilityAid),
+        isStreaking: Boolean(s.isStreaking),
         speechText: s.speechText ?? null,
       });
       rig.setSelected(s.id === selectedId);
@@ -3187,65 +3197,94 @@ export class HearthvaleEngine {
         s.action === 'socializing' ||
         s.action === 'trading' ||
         s.action === 'arguing' ||
+        s.action === 'heckling' ||
         s.action === 'voting';
 
       if (this.serverConnected && dt > 0) {
-        if (moving) s.walkCycle += dt * 7.5;
+        if (moving) s.walkCycle += dt * (s.action === 'streaking' ? 11.5 : 7.5);
         if (working) s.workSwingPhase += dt * 7.0;
       }
 
       if (s.action === 'sleeping') {
         rig.bodyPivot.position.y = -0.22;
-        rig.bodyPivot.rotation.x = 0.25;
-        rig.bodyPivot.rotation.z = 0;
+        rig.bodyPivot.rotation.set(0.25, 0, 0);
         rig.leftLeg.rotation.x = -0.8;
         rig.rightLeg.rotation.x = -0.8;
         rig.leftArm.rotation.x = -0.35;
         rig.rightArm.rotation.x = -0.35;
-        rig.head.rotation.x = 0.32;
+        rig.head.rotation.set(0.32, 0, 0);
+      } else if (s.action === 'dancing') {
+        const beat = this.simTime * 8.6 + s.x * 1.7;
+        const bounce = Math.abs(Math.sin(beat));
+        rig.bodyPivot.position.y = bounce * 0.17;
+        rig.bodyPivot.rotation.x = Math.sin(beat * 0.5) * 0.14;
+        rig.bodyPivot.rotation.y = Math.sin(beat * 0.5) * 0.58;
+        rig.bodyPivot.rotation.z = Math.cos(beat) * 0.16;
+        rig.leftLeg.rotation.x = Math.sin(beat) * 0.55;
+        rig.rightLeg.rotation.x = -Math.sin(beat) * 0.55;
+        rig.leftArm.rotation.x = -2.35 + Math.sin(beat) * 0.65;
+        rig.rightArm.rotation.x = -2.35 - Math.sin(beat) * 0.65;
+        rig.head.rotation.x = Math.sin(beat * 2) * 0.16;
+        rig.head.rotation.y = Math.cos(beat * 0.5) * 0.25;
       } else if (moving) {
         const stride = Math.sin(s.walkCycle);
         const limp = (s.traits ?? []).includes('one_legged');
-        rig.bodyPivot.position.y = Math.abs(Math.cos(s.walkCycle)) * (limp ? 0.11 : 0.08);
-        rig.bodyPivot.rotation.x = 0.08;
-        rig.bodyPivot.rotation.z = limp ? Math.sin(s.walkCycle) * 0.08 : 0;
-        rig.leftLeg.rotation.x = stride * 0.65;
-        rig.rightLeg.rotation.x = -stride * (limp ? 0.35 : 0.65);
-        rig.leftArm.rotation.x = -stride * 0.55;
-        rig.rightArm.rotation.x =
-          s.toolVisual === 'torch' || s.toolVisual === 'spear'
+        const wildRun = s.action === 'streaking';
+        rig.bodyPivot.position.y = Math.abs(Math.cos(s.walkCycle)) * (wildRun ? 0.14 : limp ? 0.11 : 0.08);
+        rig.bodyPivot.rotation.x = wildRun ? 0.14 : 0.08;
+        rig.bodyPivot.rotation.y = 0;
+        rig.bodyPivot.rotation.z = wildRun
+          ? Math.sin(s.walkCycle) * 0.12
+          : limp
+            ? Math.sin(s.walkCycle) * 0.08
+            : 0;
+        rig.leftLeg.rotation.x = stride * (wildRun ? 0.85 : 0.65);
+        rig.rightLeg.rotation.x = -stride * (limp ? 0.35 : wildRun ? 0.85 : 0.65);
+        rig.leftArm.rotation.x = wildRun ? -2.55 + stride * 0.55 : -stride * 0.55;
+        rig.rightArm.rotation.x = wildRun
+          ? -2.55 - stride * 0.55
+          : s.toolVisual === 'torch' || s.toolVisual === 'spear'
             ? -1.05
             : s.toolVisual === 'cane'
               ? -0.35 + stride * 0.25
               : stride * 0.55;
-        rig.head.rotation.x = 0;
+        rig.head.rotation.x = wildRun ? -0.18 : 0;
+        rig.head.rotation.y = wildRun ? Math.sin(s.walkCycle * 0.5) * 0.22 : 0;
       } else if (working) {
         const swing = Math.sin(s.workSwingPhase);
         rig.bodyPivot.position.y = 0;
-        rig.bodyPivot.rotation.x = 0.14 + Math.max(0, swing) * 0.14;
-        rig.bodyPivot.rotation.z = 0;
+        rig.bodyPivot.rotation.set(0.14 + Math.max(0, swing) * 0.14, 0, 0);
         rig.leftLeg.rotation.x = 0;
         rig.rightLeg.rotation.x = 0;
         rig.rightArm.rotation.x = -1.25 + swing * 0.95;
         rig.leftArm.rotation.x = -0.35 + swing * 0.25;
-        rig.head.rotation.x = 0.12;
+        rig.head.rotation.set(0.12, 0, 0);
       } else if (social) {
-        const speed = s.action === 'arguing' ? 10.5 : 5.2;
+        const fierce = s.action === 'arguing' || s.action === 'heckling';
+        const speed = fierce ? 11.2 : 5.2;
         const nod = Math.sin(this.simTime * speed + s.x);
-        rig.bodyPivot.position.y = Math.abs(nod) * (s.action === 'arguing' ? 0.06 : 0.03);
-        rig.bodyPivot.rotation.x = 0;
-        rig.bodyPivot.rotation.z = 0;
+        rig.bodyPivot.position.y = Math.abs(nod) * (fierce ? 0.07 : 0.03);
+        rig.bodyPivot.rotation.set(fierce ? 0.08 : 0, 0, 0);
         rig.leftLeg.rotation.x = 0;
         rig.rightLeg.rotation.x = 0;
-        rig.leftArm.rotation.x = s.action === 'arguing' ? -0.95 + nod * 0.5 : -0.45 + nod * 0.28;
-        rig.rightArm.rotation.x = s.action === 'arguing' ? -1.05 - nod * 0.55 : -0.55 - nod * 0.32;
+        rig.leftArm.rotation.x = fierce ? -1.05 + nod * 0.6 : -0.45 + nod * 0.28;
+        rig.rightArm.rotation.x = fierce ? -1.2 - nod * 0.65 : -0.55 - nod * 0.32;
         rig.head.rotation.x = nod * 0.18;
         rig.head.rotation.y = Math.sin(this.simTime * 2.1 + s.z) * 0.22;
+      } else if (s.action === 'slacking') {
+        const sway = Math.sin(this.simTime * 1.4 + s.x);
+        rig.bodyPivot.position.y = -0.05 + sway * 0.02;
+        rig.bodyPivot.rotation.set(-0.18, 0, sway * 0.06);
+        rig.leftLeg.rotation.x = 0.12;
+        rig.rightLeg.rotation.x = -0.08;
+        rig.leftArm.rotation.x = 0.25;
+        rig.rightArm.rotation.x = 0.25;
+        rig.head.rotation.x = -0.36;
+        rig.head.rotation.y = Math.sin(this.simTime * 0.6 + s.z) * 0.3;
       } else {
         const breath = Math.sin(this.simTime * 2.4 + s.x * 0.5);
         rig.bodyPivot.position.y = breath * 0.025;
-        rig.bodyPivot.rotation.x = 0;
-        rig.bodyPivot.rotation.z = 0;
+        rig.bodyPivot.rotation.set(0, 0, 0);
         rig.leftLeg.rotation.x = THREE.MathUtils.damp(rig.leftLeg.rotation.x, 0, 8, dt || 0.016);
         rig.rightLeg.rotation.x = THREE.MathUtils.damp(rig.rightLeg.rotation.x, 0, 8, dt || 0.016);
         rig.leftArm.rotation.x = THREE.MathUtils.damp(rig.leftArm.rotation.x, 0, 8, dt || 0.016);
@@ -3937,6 +3976,9 @@ export class HearthvaleEngine {
             id: s.id,
             name: s.name,
             nickname: s.nickname,
+            startAge: s.startAge,
+            childhood: s.childhood,
+            adulthood: s.adulthood,
             generation: s.generation,
             tunicColor: s.tunicColor,
             appearance: s.appearance,
@@ -3946,6 +3988,18 @@ export class HearthvaleEngine {
             ownerName: s.ownerName,
             friendsCount,
             rivalsCount,
+            personalitySummary: s.personalitySummary || '',
+            personalGoal: s.personalGoal || '',
+            aiFocus:
+              s.aiDirective && s.aiDirective.expiresAtMs > Date.now()
+                ? s.aiDirective.focus
+                : null,
+            aiDirectiveReason:
+              s.aiDirective && s.aiDirective.expiresAtMs > Date.now()
+                ? s.aiDirective.reason
+                : null,
+            memories: Array.isArray(s.memories) ? s.memories : [],
+            opinions: this.buildOpinionsForHud(s),
             traits: s.traits ?? [],
             job: s.job ?? 'unassigned',
             isLeader: Boolean(s.isLeader),
@@ -3953,6 +4007,7 @@ export class HearthvaleEngine {
             hasSpear: Boolean(s.hasSpear),
             hasFurCloak: Boolean(s.hasFurCloak),
             hasMobilityAid: Boolean(s.hasMobilityAid),
+            isStreaking: Boolean(s.isStreaking),
             speechText: s.speechText ?? null,
             alive: s.alive,
             causeOfDeath: s.causeOfDeath,
@@ -3970,6 +4025,7 @@ export class HearthvaleEngine {
             skills: { ...s.skills },
           }
         : null,
+      brainStatus: this.brainStatus,
       settlement: {
         completedStructures,
         treeCount: this.resources.filter((r) => r.kind === 'pine' || r.kind === 'oak').length,
@@ -4010,6 +4066,32 @@ export class HearthvaleEngine {
           })),
       },
     });
+  }
+
+  private buildOpinionsForHud(s: SurvivorState): HudSettlerOpinion[] {
+    const peerIds = new Set<string>([
+      ...Object.keys(s.relationships || {}),
+      ...Object.keys(s.opinions || {}),
+    ]);
+    const list: HudSettlerOpinion[] = [];
+    for (const id of peerIds) {
+      if (id === s.id) continue;
+      const peer = this.survivors.find((o) => o.id === id);
+      if (!peer) continue;
+      const score = Math.round(s.relationships?.[id] ?? 0);
+      const note =
+        s.opinions?.[id] ||
+        (s.partnerId === id
+          ? 'My partner in this valley.'
+          : score >= 45
+            ? 'Trusted friend I can count on.'
+            : score <= -30
+              ? 'We have clashed — keeping my guard up.'
+              : 'Still getting to know them.');
+      list.push({ id, name: peer.name, score, note });
+    }
+    list.sort((a, b) => Math.abs(b.score) - Math.abs(a.score));
+    return list.slice(0, 8);
   }
 
   private inspectSurvivorQuiet(id?: string) {

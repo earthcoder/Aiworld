@@ -52,6 +52,10 @@ export type AIActionType =
   | 'trading'
   | 'arguing'
   | 'voting'
+  | 'dancing'
+  | 'streaking'
+  | 'heckling'
+  | 'slacking'
   | 'fleeing'
   | 'grieving'
   | 'dead';
@@ -299,6 +303,54 @@ export interface SurvivorSkills {
   architecture: number;
 }
 
+export type BrainFocus =
+  | 'forage'
+  | 'chop'
+  | 'mine'
+  | 'build'
+  | 'craft'
+  | 'hunt'
+  | 'socialize'
+  | 'explore'
+  | 'rest'
+  | 'stoke_fire'
+  | 'dance'
+  | 'streak'
+  | 'dress'
+  | 'heckle'
+  | 'slack_off';
+
+export interface BrainDirective {
+  focus: BrainFocus;
+  targetSurvivorId?: string | null;
+  reason: string;
+  expiresAtMs: number;
+}
+
+export interface SettlerMemory {
+  day: number;
+  timeStr: string;
+  withId?: string;
+  withName?: string;
+  summary: string;
+  sentiment: 'positive' | 'negative' | 'neutral';
+}
+
+export interface BrainStatus {
+  enabled: boolean;
+  active: boolean;
+  model: string;
+  lastError: string | null;
+  totalThoughts: number;
+}
+
+export interface HudSettlerOpinion {
+  id: string;
+  name: string;
+  score: number;
+  note: string;
+}
+
 export interface SurvivorState {
   id: string;
   name: string;
@@ -321,12 +373,19 @@ export interface SurvivorState {
   hasSpear: boolean;
   hasFurCloak: boolean;
   hasMobilityAid: boolean;
+  isStreaking?: boolean;
   speechText: string | null;
   speechTimer: number;
   partnerId: string | null;
   partnerName: string | null;
   relationships: Record<string, number>; // -100 (hate/rivals) to +100 (love/partners)
   socialCooldown: number;
+  personalitySummary: string;
+  personalGoal: string;
+  aiDirective: BrainDirective | null;
+  memories: SettlerMemory[];
+  opinions: Record<string, string>; // keyed by other survivor id
+  brainLastThoughtAtMs?: number;
   x: number;
   z: number;
   facing: number;
@@ -534,6 +593,9 @@ export interface HudSnapshot {
     id: string;
     name: string;
     nickname?: string;
+    startAge?: number;
+    childhood?: string;
+    adulthood?: string;
     generation: number;
     tunicColor: string;
     appearance?: SettlerAppearance;
@@ -545,12 +607,19 @@ export interface HudSnapshot {
     hasSpear: boolean;
     hasFurCloak: boolean;
     hasMobilityAid: boolean;
+    isStreaking?: boolean;
     speechText: string | null;
     partnerName: string | null;
     ownerUid: string | null;
     ownerName: string | null;
     friendsCount: number;
     rivalsCount: number;
+    personalitySummary: string;
+    personalGoal: string;
+    aiFocus: BrainFocus | null;
+    aiDirectiveReason: string | null;
+    memories: SettlerMemory[];
+    opinions: HudSettlerOpinion[];
     alive: boolean;
     causeOfDeath: string | null;
     action: AIActionType;
@@ -566,6 +635,7 @@ export interface HudSnapshot {
     inventory: SurvivorInventory;
     skills: SurvivorSkills;
   } | null;
+  brainStatus?: BrainStatus | null;
   settlement: {
     completedStructures: number;
     treeCount: number;
@@ -829,6 +899,7 @@ export interface ServerWorldState {
   resources: WorldResource[];
   structures: WorldStructure[];
   chronicle: ChronicleEntry[];
+  brainStatus?: BrainStatus;
   connectedObservers: number;
   revision: number;
 }

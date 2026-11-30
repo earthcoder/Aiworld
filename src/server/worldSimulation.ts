@@ -3,14 +3,17 @@ import path from 'path';
 import {
   createInitialSurvivor,
   normalizeSurvivorState,
+  pushSettlerMemory,
   RESIDENT_TUNIC_PALETTE,
   rollStarterSquadDraft,
   runValleyElection,
   sanitizeAppearance,
+  setSpeech,
   stepSurvivorAI,
   stepWildlifeAI,
   SURVIVOR_NAMES,
 } from '../game/ai';
+import { SettlerBrainService, type BrainWorldSnapshot } from './settlerBrain';
 import {
   findNearestWalkableSpot,
   getValleyBiomeAt,
@@ -173,6 +176,13 @@ export class ServerWorldSimulation {
   private dirty = false;
   private pendingTimeouts = new Set<NodeJS.Timeout>();
 
+  private readonly brain = new SettlerBrainService();
+  private brainInFlight = false;
+  private lastBrainDispatchMs = 0;
+  private lastConvoBrainMs = 0;
+  private urgentThinkQueue: string[] = [];
+  private manualThinkCooldownById = new Map<string, number>();
+
   constructor(opts: {
     dataDir: string;
     fetchWeather: WeatherFetcherFn;
@@ -252,6 +262,7 @@ export class ServerWorldSimulation {
       homeZoneCount: this.homeZones.length,
       structuresBuilt: this.structures.filter((st) => st.buildProgress >= 1 && st.kind !== 'gravestone').length,
       connectedObservers: this.connectedObservers,
+      brain: this.brain.getStatus(),
       uptimeSec: Math.round((Date.now() - this.startedAtMs) / 1000),
     };
   }
@@ -314,6 +325,7 @@ export class ServerWorldSimulation {
       resources: this.resources,
       structures: this.structures,
       chronicle: this.chronicle,
+      brainStatus: this.brain.getStatus(),
       connectedObservers: this.connectedObservers,
       revision: this.revision,
     };
@@ -470,6 +482,7 @@ export class ServerWorldSimulation {
       `${cleanName} (guided by ${params.displayName}) settled in Hearthvale and claimed ${zone.label}!`,
       'milestone'
     );
+    this.queueUrgentThink(newSurvivor.id);
     this.onFxBroadcast({ type: 'social', kind: 'partner', x: spot.x, z: spot.z });
     this.commitAction();
     return { ok: true, survivor: newSurvivor, zone };
@@ -604,6 +617,9 @@ export class ServerWorldSimulation {
       spawned.push(resident);
     }
 
+    for (const s of spawned) {
+      this.queueUrgentThink(s.id);
+    }
     this.addChronicle(
       `${params.displayName} founded "${zone.label}" with ${spawned.length} settlers (${spawned.map((s) => s.name).join(', ')})!`,
       'milestone'
@@ -1299,6 +1315,7 @@ export class ServerWorldSimulation {
     if (this.speed > 0) {
       const simDt = realDt * this.speed;
       this.stepSimulationCore(simDt, realDt, false);
+      this.pumpSettlerBrains(now, false);
       this.revision++;
       this.dirty = true;
     }
@@ -1309,6 +1326,277 @@ export class ServerWorldSimulation {
 
     if (this.dirty && now - this.lastSaveMs >= SAVE_INTERVAL_MS) {
       this.saveToDisk();
+    }
+  }
+
+  // =========================================================================
+  // GEMINI AUTONOMOUS SETTLER BRAINS (STAGGERED NON-BLOCKING SCHEDULER)
+  // =========================================================================
+
+  private queueUrgentThink(survivorId: string, front = false) {
+    if (!survivorId) return;
+    this.urgentThinkQueue = this.urgentThinkQueue.filter((id) => id !== survivorId);
+    if (front) {
+      this.urgentThinkQueue.unshift(survivorId);
+    } else {
+      this.urgentThinkQueue.push(survivorId);
+    }
+  }
+
+  public requestSettlerThought(survivorId: string): boolean {
+    const target = this.survivors.find((s) => s.id === survivorId && s.alive);
+    if (!target || !this.brain.isEnabled()) return false;
+    const now = Date.now();
+    const lastManual = this.manualThinkCooldownById.get(survivorId) ?? 0;
+    if (now - lastManual < 8_000) return false;
+    this.manualThinkCooldownById.set(survivorId, now);
+    this.queueUrgentThink(survivorId, true);
+    this.pumpSettlerBrains(now, true);
+    return true;
+  }
+
+  private getDayPhaseLabel(): string {
+    const t = this.timeOfDay;
+    if (t >= 0.21 && t < 0.31) return 'Dawn';
+    if (t >= 0.31 && t < 0.69) return 'Daylight';
+    if (t >= 0.69 && t < 0.81) return 'Dusk';
+    return 'Night';
+  }
+
+  private buildBrainWorldSnapshot(householdId: string): BrainWorldSnapshot {
+    const matchingZone = this.homeZones.find((z) => `hh_${z.ownerUid}` === householdId);
+    return {
+      day: this.day,
+      timeStr: this.formatClock(),
+      dayPhaseLabel: this.getDayPhaseLabel(),
+      weather: this.weather,
+      temperatureC: this.computeCurrentTemperatureC(),
+      structures: this.structures,
+      tribeLabel: matchingZone?.label,
+    };
+  }
+
+  private pumpSettlerBrains(nowMs: number, forceImmediate: boolean) {
+    if (this.brainInFlight || !this.brain.isReadyNow(nowMs)) return;
+
+    const alive = this.survivors.filter((s) => s.alive);
+    if (alive.length === 0) return;
+
+    // 1. Drain urgent queue (newly spawned tribes or player-requested thoughts)
+    while (this.urgentThinkQueue.length > 0) {
+      const nextId = this.urgentThinkQueue[0];
+      const found = alive.find((s) => s.id === nextId);
+      if (!found) {
+        this.urgentThinkQueue.shift();
+        continue;
+      }
+      if (!forceImmediate && nowMs - this.lastBrainDispatchMs < 3_500) {
+        return;
+      }
+      this.urgentThinkQueue.shift();
+      void this.runSettlerThought(found.id);
+      return;
+    }
+
+    // 2. Round-robin living settlers so each maintains an evolving personality & distinct agenda
+    if (nowMs - this.lastBrainDispatchMs < 18_000) return;
+
+    let oldest: SurvivorState | null = null;
+    let oldestTs = Infinity;
+    for (const s of alive) {
+      if (s.action === 'fleeing' || s.action === 'dead') continue;
+      const lastTs = s.brainLastThoughtAtMs ?? 0;
+      if (nowMs - lastTs < 75_000) continue;
+      if (lastTs < oldestTs) {
+        oldestTs = lastTs;
+        oldest = s;
+      }
+    }
+
+    if (oldest) {
+      void this.runSettlerThought(oldest.id);
+    }
+  }
+
+  private async runSettlerThought(survivorId: string) {
+    const initial = this.survivors.find((s) => s.id === survivorId && s.alive);
+    if (!initial) return;
+
+    this.brainInFlight = true;
+    this.lastBrainDispatchMs = Date.now();
+    try {
+      const result = await this.brain.thinkForSettler(
+        initial,
+        this.survivors,
+        this.buildBrainWorldSnapshot(initial.householdId)
+      );
+      if (!result) return;
+
+      const s = this.survivors.find((x) => x.id === survivorId && x.alive);
+      if (!s) return;
+
+      const now = Date.now();
+      s.brainLastThoughtAtMs = now;
+      s.personalitySummary = result.personalityNote;
+      s.personalGoal = result.personalGoal;
+      s.thought = result.thought;
+
+      const targetPeer = result.targetPersonName
+        ? this.survivors.find(
+            (o) =>
+              o.id !== s.id &&
+              o.alive &&
+              o.name.toLowerCase() === result.targetPersonName.toLowerCase()
+          )
+        : null;
+
+      s.aiDirective = {
+        focus: result.focus,
+        targetSurvivorId: targetPeer?.id ?? null,
+        reason: result.thought,
+        expiresAtMs: now + 180_000 + Math.floor(Math.random() * 60_000),
+      };
+
+      if (result.focus === 'streak' && !s.isStreaking) {
+        s.isStreaking = true;
+        this.addChronicle(
+          `${s.name} tossed their clothes aside and started streaking across camp!`,
+          'neutral'
+        );
+      } else if (result.focus === 'dress' && s.isStreaking) {
+        s.isStreaking = false;
+        this.addChronicle(`${s.name} finally put their clothes back on.`, 'neutral');
+      }
+
+      if (result.speech) {
+        setSpeech(s, result.speech, 14);
+      }
+
+      if (result.memorySummary) {
+        pushSettlerMemory(s, {
+          day: this.day,
+          timeStr: this.formatClock(),
+          withId: targetPeer?.id,
+          withName: targetPeer?.name,
+          summary: result.memorySummary,
+          sentiment: result.sentiment,
+        });
+      }
+
+      // Immediately pivot onto the new Gemini focus unless in an active survival emergency
+      const inEmergency =
+        s.needs.hunger < 30 ||
+        s.needs.warmth < 30 ||
+        s.needs.energy < 20 ||
+        s.action === 'fleeing' ||
+        s.action === 'grieving' ||
+        s.action === 'arguing' ||
+        s.action === 'trading';
+      if (!inEmergency) {
+        s.action = 'idle';
+        s.decisionCooldown = 0.2;
+      }
+
+      this.dirty = true;
+      this.revision++;
+      if (this.connectedObservers > 0) {
+        this.broadcastState();
+      }
+    } finally {
+      this.brainInFlight = false;
+    }
+  }
+
+  private async runAiConversation(
+    idA: string,
+    idB: string,
+    kind: 'chat' | 'trade' | 'partner' | 'child' | 'argue' | 'vote'
+  ) {
+    const initA = this.survivors.find((s) => s.id === idA && s.alive);
+    const initB = this.survivors.find((s) => s.id === idB && s.alive);
+    if (!initA || !initB) return;
+
+    this.brainInFlight = true;
+    this.lastConvoBrainMs = Date.now();
+    this.lastBrainDispatchMs = Date.now();
+    try {
+      const result = await this.brain.converseBetweenSettlers(
+        initA,
+        initB,
+        kind,
+        this.buildBrainWorldSnapshot(initA.householdId)
+      );
+      if (!result) return;
+
+      const a = this.survivors.find((s) => s.id === idA && s.alive);
+      const b = this.survivors.find((s) => s.id === idB && s.alive);
+      if (!a || !b) return;
+
+      // Deliver natural 2-way dialogue: A speaks immediately, B replies 3.2s later
+      setSpeech(a, result.lineA, 14);
+      const replyTimer = setTimeout(() => {
+        this.pendingTimeouts.delete(replyTimer);
+        const liveB = this.survivors.find((s) => s.id === idB && s.alive);
+        if (liveB) {
+          setSpeech(liveB, result.lineB, 14);
+          this.revision++;
+          if (this.connectedObservers > 0) {
+            this.broadcastState();
+          }
+        }
+      }, 3200);
+      this.pendingTimeouts.add(replyTimer);
+
+      const curAB = a.relationships[b.id] ?? 0;
+      const curBA = b.relationships[a.id] ?? 0;
+      a.relationships[b.id] = Math.max(-100, Math.min(100, curAB + result.relationshipDelta));
+      b.relationships[a.id] = Math.max(-100, Math.min(100, curBA + result.relationshipDelta));
+      a.needs.mood = Math.max(5, Math.min(100, a.needs.mood + result.moodDeltaA));
+      b.needs.mood = Math.max(5, Math.min(100, b.needs.mood + result.moodDeltaB));
+
+      if (!a.opinions) a.opinions = {};
+      if (!b.opinions) b.opinions = {};
+      if (result.opinionAofB) a.opinions[b.id] = result.opinionAofB;
+      if (result.opinionBofA) b.opinions[a.id] = result.opinionBofA;
+
+      const timeStr = this.formatClock();
+      pushSettlerMemory(a, {
+        day: this.day,
+        timeStr,
+        withId: b.id,
+        withName: b.name,
+        summary: result.memoryA,
+        sentiment: result.sentiment,
+      });
+      pushSettlerMemory(b, {
+        day: this.day,
+        timeStr,
+        withId: a.id,
+        withName: a.name,
+        summary: result.memoryB,
+        sentiment: result.sentiment,
+      });
+
+      a.thought = result.memoryA;
+      b.thought = result.memoryB;
+
+      if (result.chronicleNote) {
+        const tone =
+          result.sentiment === 'negative'
+            ? 'danger'
+            : result.sentiment === 'positive'
+              ? 'blessing'
+              : 'neutral';
+        this.addChronicle(result.chronicleNote, tone);
+      }
+
+      this.dirty = true;
+      this.revision++;
+      if (this.connectedObservers > 0) {
+        this.broadcastState();
+      }
+    } finally {
+      this.brainInFlight = false;
     }
   }
 
@@ -1581,6 +1869,14 @@ export class ServerWorldSimulation {
             if (kind === 'partner' || kind === 'vote') {
               this.onFxBroadcast({ type: 'sound', kind: 'bless' });
               this.saveToDisk();
+            }
+            const nowMs = Date.now();
+            if (
+              !this.brainInFlight &&
+              this.brain.isReadyNow(nowMs) &&
+              nowMs - this.lastConvoBrainMs >= 10_000
+            ) {
+              void this.runAiConversation(a.id, b.id, kind);
             }
           }
         },

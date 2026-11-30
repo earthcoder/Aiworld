@@ -5,10 +5,12 @@ import {
   STRUCTURE_BLUEPRINTS,
   TRAIT_CATALOG,
   type AIJobRole,
+  type BrainDirective,
   type ChronicleEntry,
   type HairStyle,
   type HatStyle,
   type SettlerAppearance,
+  type SettlerMemory,
   type SquadMemberDraft,
   type StructureKind,
   type SurvivorSkills,
@@ -312,6 +314,65 @@ export function setSpeech(s: SurvivorState, text: string, durationSec = 14) {
   s.speechTimer = durationSec;
 }
 
+export function formatClockFromTimeOfDay(timeOfDay: number): string {
+  const totalMinutes = Math.floor((((timeOfDay % 1) + 1) % 1) * 24 * 60) % (24 * 60);
+  const hh = String(Math.floor(totalMinutes / 60)).padStart(2, '0');
+  const mm = String(totalMinutes % 60).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+export function pushSettlerMemory(s: SurvivorState, memory: SettlerMemory) {
+  if (!Array.isArray(s.memories)) s.memories = [];
+  const cleanSummary = memory.summary.replace(/\s+/g, ' ').trim().slice(0, 110);
+  if (!cleanSummary) return;
+  const top = s.memories[0];
+  if (top && top.summary === cleanSummary && top.day === memory.day) return;
+  s.memories = [{ ...memory, summary: cleanSummary }, ...s.memories].slice(0, 16);
+}
+
+export function buildInitialPersonality(
+  traits: TraitId[],
+  childhood?: string,
+  adulthood?: string
+): string {
+  const parts: string[] = [];
+  if (traits.includes('hot_headed')) parts.push('fierce and blunt');
+  else if (traits.includes('kind_hearted')) parts.push('warm-hearted and protective');
+  else if (traits.includes('romantic')) parts.push('hopeful and affectionate');
+  else if (traits.includes('stubborn')) parts.push('fiercely independent and headstrong');
+  else if (traits.includes('charismatic')) parts.push('natural speaker who rallies others');
+
+  if (traits.includes('blind')) parts.push('reads the world by sound and touch');
+  else if (traits.includes('one_legged')) parts.push('refuses to let a missing leg slow their grit');
+  else if (traits.includes('frail')) parts.push('cautious in harsh weather yet observant');
+
+  if (traits.includes('iron_miner')) parts.push('drawn to deep stone and iron veins');
+  else if (traits.includes('master_builder')) parts.push('obsessed with sturdy timber architecture');
+  else if (traits.includes('sharp_eyed')) parts.push('keen tracker who watches the treeline');
+  else if (traits.includes('green_thumb')) parts.push('patient grower who knows every wild plant');
+  else if (traits.includes('hearth_keeper')) parts.push('finds peace tending embers and camp morale');
+
+  const bg = adulthood || childhood;
+  const core = parts.length > 0 ? parts.join(', ') : 'resourceful and quietly observant';
+  const cap = core.charAt(0).toUpperCase() + core.slice(1);
+  return bg ? `${cap}; shaped by years as a ${bg.toLowerCase()}.` : `${cap}.`;
+}
+
+export function buildInitialPersonalGoal(traits: TraitId[]): string {
+  if (traits.includes('iron_miner')) return 'Dig a deep mine pit and strike iron ore for real tools.';
+  if (traits.includes('master_builder')) return 'Raise a proper timber cabin before the next storm hits.';
+  if (traits.includes('sharp_eyed')) return 'Scout the ridge, craft a spear, and keep wolves at bay.';
+  if (traits.includes('green_thumb')) return 'Plant a thriving berry garden so nobody goes hungry.';
+  if (traits.includes('hearth_keeper')) return 'Keep a warm campfire burning as the heart of the tribe.';
+  if (traits.includes('romantic')) return 'Find someone trustworthy in the valley to build a home with.';
+  if (traits.includes('charismatic')) return 'Earn the tribe’s trust and organize everyone’s strengths.';
+  if (traits.includes('blind') || traits.includes('one_legged')) {
+    return 'Get a workbench running and prove my craft is indispensable.';
+  }
+  if (traits.includes('hot_headed')) return 'Prove I can survive tougher conditions than anyone else here.';
+  return 'Carve out a safe, self-reliant life in Hearthvale Valley.';
+}
+
 export interface CreateSurvivorOptions {
   id?: string;
   name?: string;
@@ -408,12 +469,19 @@ export function createInitialSurvivor(
     hasSpear: false,
     hasFurCloak: false,
     hasMobilityAid: false,
+    isStreaking: false,
     speechText: null,
     speechTimer: 0,
     partnerId: null,
     partnerName: null,
     relationships: {},
     socialCooldown: 28,
+    personalitySummary: buildInitialPersonality(traits, opts.childhood, opts.adulthood),
+    personalGoal: buildInitialPersonalGoal(traits),
+    aiDirective: null,
+    memories: [],
+    opinions: {},
+    brainLastThoughtAtMs: 0,
     x,
     z,
     facing: 0.3,
@@ -511,6 +579,7 @@ export function normalizeSurvivorState(raw: Partial<SurvivorState>, fallbackIdx 
     hasSpear: Boolean(raw.hasSpear),
     hasFurCloak: Boolean(raw.hasFurCloak),
     hasMobilityAid: Boolean(raw.hasMobilityAid),
+    isStreaking: Boolean(raw.isStreaking),
     speechText: typeof raw.speechText === 'string' ? raw.speechText : null,
     speechTimer: typeof raw.speechTimer === 'number' ? raw.speechTimer : 0,
     partnerId: raw.partnerId ?? null,
@@ -518,6 +587,28 @@ export function normalizeSurvivorState(raw: Partial<SurvivorState>, fallbackIdx 
     relationships:
       raw.relationships && typeof raw.relationships === 'object' ? { ...raw.relationships } : {},
     socialCooldown: typeof raw.socialCooldown === 'number' ? raw.socialCooldown : 24,
+    personalitySummary:
+      typeof raw.personalitySummary === 'string' && raw.personalitySummary.trim()
+        ? raw.personalitySummary
+        : buildInitialPersonality(
+            Array.isArray(raw.traits) && raw.traits.length > 0 ? raw.traits : base.traits,
+            raw.childhood,
+            raw.adulthood
+          ),
+    personalGoal:
+      typeof raw.personalGoal === 'string' && raw.personalGoal.trim()
+        ? raw.personalGoal
+        : buildInitialPersonalGoal(
+            Array.isArray(raw.traits) && raw.traits.length > 0 ? raw.traits : base.traits
+          ),
+    aiDirective:
+      raw.aiDirective && typeof raw.aiDirective === 'object' && typeof raw.aiDirective.focus === 'string'
+        ? raw.aiDirective
+        : null,
+    memories: Array.isArray(raw.memories) ? raw.memories.slice(0, 16) : [],
+    opinions: raw.opinions && typeof raw.opinions === 'object' ? { ...raw.opinions } : {},
+    brainLastThoughtAtMs:
+      typeof raw.brainLastThoughtAtMs === 'number' ? raw.brainLastThoughtAtMs : 0,
     needs: {
       health: raw.needs?.health ?? 100,
       hunger: raw.needs?.hunger ?? 80,
@@ -738,14 +829,16 @@ function resolveSocialEncounter(a: SurvivorState, b: SurvivorState, ctx: AIWorld
 
     const linesA = [
       `Pull your weight, ${b.name}!`,
-      `Stop hoarding the timber!`,
-      `You never listen to anyone!`,
+      `Are you allergic to actual work, ${b.name}?`,
+      `You talk big for someone doing nothing!`,
+      `Nobody asked for your opinion, ${b.name}!`,
       `Stay away from my hearth!`,
     ];
     const linesB = [
-      `Do not tell me what to do, ${a.name}!`,
-      `I worked twice as hard as you!`,
-      `Mind your own camp!`,
+      `Cry about it, ${a.name}!`,
+      `I worked twice as hard as you, genius!`,
+      `Mind your own pathetic camp!`,
+      `Oh please, go hug a pine tree!`,
       `We should vote you out of council!`,
     ];
     const pick = Math.floor(Math.random() * linesA.length);
@@ -753,6 +846,24 @@ function resolveSocialEncounter(a: SurvivorState, b: SurvivorState, ctx: AIWorld
     setSpeech(b, linesB[pick], 15);
     a.thought = `Had a bitter clash with ${b.name}. Hard to stand them right now.`;
     b.thought = `${a.name} really gets under my skin.`;
+
+    const timeStr = formatClockFromTimeOfDay(ctx.timeOfDay);
+    pushSettlerMemory(a, {
+      day: ctx.day,
+      timeStr,
+      withId: b.id,
+      withName: b.name,
+      summary: `Clashed with ${b.name} over camp duties.`,
+      sentiment: 'negative',
+    });
+    pushSettlerMemory(b, {
+      day: ctx.day,
+      timeStr,
+      withId: a.id,
+      withName: a.name,
+      summary: `Had a heated argument with ${a.name}.`,
+      sentiment: 'negative',
+    });
 
     if (nextAB <= -65 && curRelAB > -65) {
       ctx.addChronicle(`${a.name} and ${b.name} became bitter rivals after a heated feud!`, 'danger');
@@ -860,6 +971,24 @@ function resolveSocialEncounter(a: SurvivorState, b: SurvivorState, ctx: AIWorld
     a.actionTimer = 26;
     b.actionTimer = 26;
 
+    const loveTime = formatClockFromTimeOfDay(ctx.timeOfDay);
+    pushSettlerMemory(a, {
+      day: ctx.day,
+      timeStr: loveTime,
+      withId: b.id,
+      withName: b.name,
+      summary: `Fell in love with ${b.name} and chose to share a life together.`,
+      sentiment: 'positive',
+    });
+    pushSettlerMemory(b, {
+      day: ctx.day,
+      timeStr: loveTime,
+      withId: a.id,
+      withName: a.name,
+      summary: `Fell in love with ${a.name} and united our homesteads.`,
+      sentiment: 'positive',
+    });
+
     ctx.addChronicle(`${a.name} and ${b.name} fell in love and became partners!`, 'milestone');
     ctx.onSocialEncounter?.(a, b, 'partner');
     return true;
@@ -938,6 +1067,23 @@ function resolveSocialEncounter(a: SurvivorState, b: SurvivorState, ctx: AIWorld
       a.thought = `${b.name} kindly shared ${qtyBA} ${offerBA} with me!`;
       ctx.addChronicle(`${b.name} shared ${qtyBA} ${offerBA} with ${a.name}.`, 'blessing');
     }
+    const tradeTime = formatClockFromTimeOfDay(ctx.timeOfDay);
+    pushSettlerMemory(a, {
+      day: ctx.day,
+      timeStr: tradeTime,
+      withId: b.id,
+      withName: b.name,
+      summary: a.thought,
+      sentiment: 'positive',
+    });
+    pushSettlerMemory(b, {
+      day: ctx.day,
+      timeStr: tradeTime,
+      withId: a.id,
+      withName: a.name,
+      summary: b.thought,
+      sentiment: 'positive',
+    });
     ctx.onSocialEncounter?.(a, b, 'trade');
     return true;
   }
@@ -971,18 +1117,28 @@ function resolveSocialEncounter(a: SurvivorState, b: SurvivorState, ctx: AIWorld
 
   const closeBond = nextRel >= 52;
   const chatPairs: [string, string][] =
-    a.partnerId === b.id
-      ? [[`Stay warm out here, ${b.name}.`, `Always, my love.`]]
-      : closeBond
+    a.isStreaking && !b.isStreaking
+      ? [
+          [`Clothes are overrated, ${b.name}!`, `Put a tunic on, ${a.name}, my eyes!`],
+          [`Feel that valley breeze!`, `You are completely unhinged, ${a.name}!`],
+        ]
+      : b.isStreaking && !a.isStreaking
         ? [
-            [`I trust you with my life, ${b.name}.`, `We'll make this valley a real home.`],
-            [`Maybe we should share a cabin soon?`, `I'd like that a lot, ${a.name}.`],
+            [`Uh, ${b.name}... where are your clothes?!`, `Living free, baby! Try it sometime!`],
+            [`Please tell me you didn't lose a bet.`, `No bet—just pure freedom!`],
           ]
-        : [
-            [`Heard wolves near the ridge last night.`, `Good thing we're crafting spears.`],
-            [`If we dig a deeper mine pit we'll find iron!`, `Let's stock the workbench too.`],
-            [`How's the weather treating you, ${b.name}?`, `Could use a roaring fire and berries!`],
-          ];
+        : a.partnerId === b.id
+          ? [[`Stay warm out here, ${b.name}.`, `Always, my love.`]]
+          : closeBond
+            ? [
+                [`I trust you with my life, ${b.name}.`, `We'll make this valley a real home.`],
+                [`Maybe we should share a cabin soon?`, `I'd like that a lot, ${a.name}.`],
+              ]
+            : [
+                [`Heard wolves near the ridge last night.`, `Good thing we're crafting spears.`],
+                [`If we dig a deeper mine pit we'll find iron!`, `Let's stock the workbench too.`],
+                [`How's the weather treating you, ${b.name}?`, `Could use a roaring fire and berries!`],
+              ];
   const pair = chatPairs[Math.floor(Math.random() * chatPairs.length)];
   setSpeech(a, pair[0], 14);
   setSpeech(b, pair[1], 14);
@@ -999,6 +1155,24 @@ function resolveSocialEncounter(a: SurvivorState, b: SurvivorState, ctx: AIWorld
       : closeBond
         ? `Trusting ${a.name} more each day.`
         : `Good talking with ${a.name}—teamwork keeps us alive.`;
+
+  const chatTime = formatClockFromTimeOfDay(ctx.timeOfDay);
+  pushSettlerMemory(a, {
+    day: ctx.day,
+    timeStr: chatTime,
+    withId: b.id,
+    withName: b.name,
+    summary: `Talked with ${b.name} about life in Hearthvale.`,
+    sentiment: 'positive',
+  });
+  pushSettlerMemory(b, {
+    day: ctx.day,
+    timeStr: chatTime,
+    withId: a.id,
+    withName: a.name,
+    summary: `Chatted with ${a.name} and checked on camp.`,
+    sentiment: 'positive',
+  });
 
   if (curRelAB === 0) {
     ctx.addChronicle(`${a.name} and ${b.name} talked and began planning how to survive.`, 'neutral');
@@ -1320,7 +1494,8 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
   if (ctx.weather === 'icy') targetWarmth -= 16;
   if (ctx.weather === 'snow') targetWarmth -= 18;
   if (s.toolVisual === 'torch') targetWarmth += 10;
-  if (s.hasFurCloak) targetWarmth += 18;
+  if (s.hasFurCloak && !s.isStreaking) targetWarmth += 18;
+  if (s.isStreaking) targetWarmth -= 20;
   if (hasTrait(s, 'hearth_keeper')) targetWarmth += 12;
   if (isFrail) targetWarmth -= 8;
   targetWarmth = Math.max(6, targetWarmth);
@@ -1335,10 +1510,27 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
   }
   targetWarmth = Math.max(0, Math.min(100, targetWarmth));
 
-  const warmthRate = targetWarmth > s.needs.warmth ? 0.22 : 0.011;
+  const coolRate = s.isStreaking ? 0.019 : 0.011;
+  const warmthRate = targetWarmth > s.needs.warmth ? 0.22 : coolRate;
   const wDiff = targetWarmth - s.needs.warmth;
   s.needs.warmth += Math.sign(wDiff) * Math.min(Math.abs(wDiff), warmthRate * simDt);
   s.needs.warmth = Math.max(0, Math.min(100, s.needs.warmth));
+
+  // Streaking climate effects: carefree breeze in mild weather, auto-redress if freezing
+  if (s.isStreaking) {
+    if (ctx.temperatureC >= 14 && ctx.weather === 'clear') {
+      s.needs.mood = Math.min(100, s.needs.mood + 0.03 * simDt);
+    }
+    if (s.needs.warmth < 32) {
+      s.isStreaking = false;
+      s.thought = 'Okay, way too cold for this—putting my tunic back on!';
+      setSpeech(s, 'Brrr! Okay, clothes back on!', 12);
+      if (s.action === 'streaking') {
+        s.action = 'idle';
+        s.decisionCooldown = 0.4;
+      }
+    }
+  }
 
   // Energy
   if (s.action === 'sleeping') {
@@ -1558,6 +1750,88 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     }
   }
 
+  // Track moving peer while walking over to heckle / roast them
+  if (s.action === 'heckling' && s.targetEntityId) {
+    const peer = ctx.allSurvivors.find((o) => o.id === s.targetEntityId && o.alive);
+    if (peer) {
+      s.targetX = peer.x;
+      s.targetZ = peer.z;
+      if (dist2D(s.x, s.z, peer.x, peer.z) < 2.8) {
+        s.targetEntityId = null;
+        s.facing = Math.atan2(peer.x - s.x, peer.z - s.z);
+        peer.facing = Math.atan2(s.x - peer.x, s.z - peer.z);
+
+        const drop = 14 + Math.floor(Math.random() * 9);
+        s.relationships[peer.id] = Math.max(-100, (s.relationships[peer.id] ?? 0) - drop);
+        peer.relationships[s.id] = Math.max(-100, (peer.relationships[s.id] ?? 0) - drop);
+        s.needs.mood = Math.min(100, s.needs.mood + 4);
+        peer.needs.mood = Math.max(5, peer.needs.mood - 8);
+        s.needs.social = Math.min(100, s.needs.social + 16);
+        peer.needs.social = Math.min(100, peer.needs.social + 10);
+        s.socialCooldown = 190;
+        peer.socialCooldown = 190;
+
+        const roasts = [
+          `Hey ${peer.name}, nice job doing literally nothing!`,
+          `Did you build that blindfolded, ${peer.name}?`,
+          `Get out of my way, ${peer.name}, you're useless!`,
+          `You smell like wet pine bark, ${peer.name}!`,
+          `Honestly ${peer.name}, a rabbit works harder than you!`,
+        ];
+        const clapbacks = [
+          `Oh shut it, ${s.name}!`,
+          `Says the biggest slacker in the valley!`,
+          `Go chew on a rock, ${s.name}!`,
+          `Nobody asked you, ${s.name}!`,
+          `Keep talking and see what happens!`,
+        ];
+        const idx = Math.floor(Math.random() * roasts.length);
+        setSpeech(s, roasts[idx], 15);
+        setSpeech(peer, clapbacks[idx], 15);
+        s.thought = `Told ${peer.name} exactly what I think of them. Felt weirdly great.`;
+        peer.thought = `${s.name} marched right up and insulted me out of nowhere!`;
+
+        const timeStr = formatClockFromTimeOfDay(ctx.timeOfDay);
+        pushSettlerMemory(s, {
+          day: ctx.day,
+          timeStr,
+          withId: peer.id,
+          withName: peer.name,
+          summary: `Heckled ${peer.name} to their face.`,
+          sentiment: 'negative',
+        });
+        pushSettlerMemory(peer, {
+          day: ctx.day,
+          timeStr,
+          withId: s.id,
+          withName: s.name,
+          summary: `${s.name} walked up and rudely roasted me.`,
+          sentiment: 'negative',
+        });
+        ctx.addChronicle(`${s.name} marched up and rudely heckled ${peer.name}!`, 'neutral');
+
+        s.action = 'arguing';
+        s.actionLabel = `Heckling ${peer.name}`;
+        s.targetX = s.x;
+        s.targetZ = s.z;
+        s.actionTimer = 14;
+        if (peer.action !== 'sleeping' && peer.action !== 'fleeing') {
+          peer.action = 'arguing';
+          peer.actionLabel = `Clapping back at ${s.name}`;
+          peer.targetX = peer.x;
+          peer.targetZ = peer.z;
+          peer.actionTimer = 14;
+        }
+        ctx.onSocialEncounter?.(s, peer, 'argue');
+        return;
+      }
+    } else {
+      s.action = 'idle';
+      s.targetEntityId = null;
+      s.decisionCooldown = 0.4;
+    }
+  }
+
   // Track moving wildlife during hunting
   if (s.action === 'hunting' && s.targetEntityId && ctx.wildlife) {
     const prey = ctx.wildlife.find((w) => w.id === s.targetEntityId && w.alive);
@@ -1593,7 +1867,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
               ? 2.1
               : s.action === 'sleeping'
                 ? 1.4
-                : s.action === 'socializing'
+                : s.action === 'socializing' || s.action === 'heckling'
                   ? 2.4
                   : 0.9;
 
@@ -1601,15 +1875,19 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     let baseSpeed =
       s.action === 'fleeing'
         ? 5.2
-        : s.action === 'hunting'
-          ? 3.85
-          : s.needs.energy < 15
-            ? 1.9
-            : ctx.iceCover > 0.45
-              ? 2.2
-              : ctx.snowCover > 0.5
-                ? 2.6
-                : 3.3;
+        : s.action === 'streaking'
+          ? 4.45
+          : s.action === 'hunting'
+            ? 3.85
+            : s.action === 'heckling'
+              ? 3.6
+              : s.needs.energy < 15
+                ? 1.9
+                : ctx.iceCover > 0.45
+                  ? 2.2
+                  : ctx.snowCover > 0.5
+                    ? 2.6
+                    : 3.3;
 
     // Trait & mobility-aid speed modifiers
     if (isOneLegged) baseSpeed *= s.hasMobilityAid ? 0.78 : 0.58;
@@ -1657,8 +1935,11 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       s.toolVisual = isNightTime(ctx.timeOfDay) ? 'torch' : 'none';
     }
 
-    if (s.action === 'fleeing') {
+    if (s.action === 'fleeing' || s.action === 'streaking') {
       s.actionTimer -= simDt;
+      if (s.action === 'streaking' && ctx.temperatureC >= 10) {
+        s.needs.mood = Math.min(100, s.needs.mood + 0.06 * simDt);
+      }
       if (s.actionTimer <= 0) {
         s.action = 'idle';
         s.decisionCooldown = 0.5;
@@ -1670,6 +1951,57 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
   // =========================================================================
   // 3. EXECUTING CURRENT ARRIVED ACTION
   // =========================================================================
+  if (s.action === 'dancing') {
+    s.toolVisual = 'none';
+    s.needs.mood = Math.min(100, s.needs.mood + 0.08 * simDt);
+    s.needs.social = Math.min(100, s.needs.social + 0.04 * simDt);
+    s.actionTimer -= simDt;
+    if (s.actionTimer <= 0) {
+      s.action = 'idle';
+      s.decisionCooldown = 0.6;
+    }
+    return;
+  }
+
+  if (s.action === 'streaking') {
+    s.toolVisual = 'none';
+    s.isStreaking = true;
+    if (ctx.temperatureC >= 10) {
+      s.needs.mood = Math.min(100, s.needs.mood + 0.06 * simDt);
+    }
+    s.actionTimer -= simDt;
+    if (s.actionTimer <= 0) {
+      s.action = 'idle';
+      s.decisionCooldown = 0.6;
+      return;
+    }
+    // Keep zooming around camp in playful loops while streaking
+    for (let i = 0; i < 10; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = 4 + Math.random() * 11;
+      const wx = s.homeX + Math.cos(a) * r;
+      const wz = s.homeZ + Math.sin(a) * r;
+      if (isWalkable(wx, wz) && Math.hypot(wx, wz) < PLAYABLE_RADIUS - 3) {
+        s.targetX = wx;
+        s.targetZ = wz;
+        break;
+      }
+    }
+    return;
+  }
+
+  if (s.action === 'slacking') {
+    s.toolVisual = 'none';
+    s.needs.energy = Math.min(100, s.needs.energy + 0.05 * simDt);
+    s.needs.mood = Math.min(100, s.needs.mood + 0.04 * simDt);
+    s.actionTimer -= simDt;
+    if (s.actionTimer <= 0) {
+      s.action = 'idle';
+      s.decisionCooldown = 0.6;
+    }
+    return;
+  }
+
   if (
     s.action === 'socializing' ||
     s.action === 'trading' ||
@@ -1683,6 +2015,13 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       s.targetEntityId = null;
       s.decisionCooldown = 0.6;
     }
+    return;
+  }
+
+  if (s.action === 'heckling') {
+    s.action = 'idle';
+    s.targetEntityId = null;
+    s.decisionCooldown = 0.5;
     return;
   }
 
@@ -2351,6 +2690,329 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     return;
   }
 
+  // =========================================================================
+  // Priority 3.5: GEMINI AI BRAIN DIRECTIVE (Genuine Individual Divergence!)
+  // Executes right after survival emergencies so each settler pursues their
+  // own mind's focus instead of all crowding onto the exact same task.
+  // =========================================================================
+  if (s.aiDirective && s.aiDirective.expiresAtMs > Date.now()) {
+    const dir: BrainDirective = s.aiDirective;
+    const preserveThought = () => {
+      if (dir.reason && (!s.thought || s.thought.length < 6)) {
+        s.thought = dir.reason;
+      }
+    };
+
+    if (dir.focus === 'dance') {
+      s.action = 'dancing';
+      s.actionLabel = 'Dancing around';
+      preserveThought();
+      if (!s.speechText && Math.random() < 0.7) {
+        const danceLines = [
+          'Whoo! Watch these moves!',
+          'Life is too short not to dance!',
+          'Come on camp, shake a leg!',
+        ];
+        setSpeech(s, danceLines[Math.floor(Math.random() * danceLines.length)], 12);
+      }
+      s.targetEntityId = null;
+      s.targetX = s.x;
+      s.targetZ = s.z;
+      s.actionTimer = 28;
+      return;
+    }
+
+    if (dir.focus === 'streak') {
+      if (!s.isStreaking) {
+        s.isStreaking = true;
+        ctx.addChronicle(
+          `${s.name} tossed their clothes aside and started streaking across camp!`,
+          'neutral'
+        );
+      }
+      s.action = 'streaking';
+      s.actionLabel = 'Streaking carefree';
+      preserveThought();
+      if (!s.speechText) {
+        const streakLines = [
+          'WOOHOO! Clothes are a prison!',
+          'Try catching me now!',
+          'I am one with the valley breeze!',
+        ];
+        setSpeech(s, streakLines[Math.floor(Math.random() * streakLines.length)], 13);
+      }
+      s.targetEntityId = null;
+      for (let i = 0; i < 12; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const r = 5 + Math.random() * 12;
+        const wx = s.homeX + Math.cos(a) * r;
+        const wz = s.homeZ + Math.sin(a) * r;
+        if (isWalkable(wx, wz) && Math.hypot(wx, wz) < PLAYABLE_RADIUS - 3) {
+          s.targetX = wx;
+          s.targetZ = wz;
+          break;
+        }
+      }
+      s.actionTimer = 32;
+      return;
+    }
+
+    if (dir.focus === 'dress') {
+      if (s.isStreaking) {
+        s.isStreaking = false;
+        s.thought = dir.reason || 'Putting my clothes back on before I freeze.';
+        if (!s.speechText) setSpeech(s, 'Alright, getting dressed again.', 10);
+      }
+      s.aiDirective = null;
+    }
+
+    if (dir.focus === 'heckle') {
+      const candidates = ctx.allSurvivors.filter(
+        (o) =>
+          o.id !== s.id &&
+          o.alive &&
+          o.action !== 'sleeping' &&
+          o.action !== 'fleeing'
+      );
+      const targetPeer =
+        (dir.targetSurvivorId
+          ? candidates.find((o) => o.id === dir.targetSurvivorId)
+          : null) ||
+        candidates.sort((a, b) => (s.relationships[a.id] ?? 0) - (s.relationships[b.id] ?? 0))[0] ||
+        null;
+      if (targetPeer) {
+        s.action = 'heckling';
+        s.actionLabel = `Going to heckle ${targetPeer.name}`;
+        preserveThought();
+        s.targetEntityId = targetPeer.id;
+        s.targetX = targetPeer.x;
+        s.targetZ = targetPeer.z;
+        s.actionTimer = 55;
+        return;
+      }
+    }
+
+    if (dir.focus === 'slack_off') {
+      s.action = 'slacking';
+      s.actionLabel = 'Slacking off';
+      preserveThought();
+      if (!s.speechText && Math.random() < 0.65) {
+        setSpeech(s, 'Nope. Not lifting a finger right now.', 12);
+      }
+      s.targetEntityId = null;
+      s.targetX = s.x;
+      s.targetZ = s.z;
+      s.actionTimer = 34;
+      return;
+    }
+
+    if (dir.focus === 'socialize' && s.socialCooldown <= 0) {
+      const targetPeer =
+        (dir.targetSurvivorId
+          ? ctx.allSurvivors.find(
+              (o) =>
+                o.id === dir.targetSurvivorId &&
+                o.id !== s.id &&
+                o.alive &&
+                o.action !== 'sleeping' &&
+                o.action !== 'fleeing'
+            )
+          : null) ||
+        ctx.allSurvivors.find(
+          (o) =>
+            o.id !== s.id &&
+            o.alive &&
+            o.action !== 'sleeping' &&
+            o.action !== 'fleeing'
+        );
+      if (targetPeer) {
+        const peerRel = s.relationships[targetPeer.id] ?? 0;
+        s.action = 'socializing';
+        s.actionLabel = peerRel <= -25 ? `Confronting ${targetPeer.name}` : `Seeking out ${targetPeer.name}`;
+        preserveThought();
+        s.targetEntityId = targetPeer.id;
+        s.targetX = targetPeer.x;
+        s.targetZ = targetPeer.z;
+        s.actionTimer = 65;
+        return;
+      }
+    }
+
+    if (dir.focus === 'forage') {
+      const ripeG = hhStructures.find(
+        (st) => st.kind === 'garden' && st.buildProgress >= 1 && st.cropGrowth >= 0.9
+      );
+      if (ripeG) {
+        s.action = 'farming';
+        s.actionLabel = 'Harvesting garden';
+        preserveThought();
+        s.targetEntityId = ripeG.id;
+        s.targetX = ripeG.x;
+        s.targetZ = ripeG.z;
+        s.actionTimer = 42;
+        return;
+      }
+      const bush = findNearestResource(s, ctx.resources, (r) => r.kind === 'berries' && r.amount > 0);
+      if (bush) {
+        s.action = 'foraging';
+        s.actionLabel = 'Foraging wild berries';
+        preserveThought();
+        s.targetEntityId = bush.id;
+        s.targetX = bush.x;
+        s.targetZ = bush.z;
+        s.actionTimer = 38;
+        return;
+      }
+    }
+
+    if (dir.focus === 'chop') {
+      const tree = findNearestResource(
+        s,
+        ctx.resources,
+        (r) => (r.kind === 'pine' || r.kind === 'oak') && r.amount > 0
+      );
+      if (tree) {
+        s.action = 'chopping';
+        s.actionLabel = 'Chopping timber';
+        preserveThought();
+        s.targetEntityId = tree.id;
+        s.targetX = tree.x;
+        s.targetZ = tree.z;
+        s.actionTimer = 50;
+        return;
+      }
+    }
+
+    if (dir.focus === 'mine') {
+      const pit =
+        hhStructures.find((st) => st.kind === 'minepit' && st.buildProgress >= 1) ||
+        ctx.structures.find(
+          (st) => st.kind === 'minepit' && st.buildProgress >= 1 && dist2D(s.x, s.z, st.x, st.z) < 28
+        );
+      if (pit && !isFrail) {
+        s.action = 'digging';
+        s.actionLabel = 'Digging in Mine Pit';
+        preserveThought();
+        s.targetEntityId = pit.id;
+        s.targetX = pit.x;
+        s.targetZ = pit.z;
+        s.actionTimer = 46;
+        return;
+      }
+      const rock = findNearestResource(s, ctx.resources, (r) => r.kind === 'rock' && r.amount > 0);
+      if (rock) {
+        s.action = 'mining';
+        s.actionLabel = 'Quarrying stone';
+        preserveThought();
+        s.targetEntityId = rock.id;
+        s.targetX = rock.x;
+        s.targetZ = rock.z;
+        s.actionTimer = 58;
+        return;
+      }
+    }
+
+    if (dir.focus === 'hunt' && !isBlind && !isFrail && (!isOneLegged || s.hasSpear)) {
+      let bestPrey: WildlifeEntity | null = null;
+      let bestDist = 34;
+      for (const w of ctx.wildlife || []) {
+        if (!w.alive) continue;
+        if (w.kind === 'wolf' && !s.hasSpear) continue;
+        const d = dist2D(s.x, s.z, w.x, w.z);
+        if (d < bestDist) {
+          bestDist = d;
+          bestPrey = w;
+        }
+      }
+      if (bestPrey) {
+        s.action = 'hunting';
+        s.actionLabel =
+          bestPrey.kind === 'deer'
+            ? 'Hunting deer'
+            : bestPrey.kind === 'wolf'
+              ? 'Tracking wolf'
+              : 'Hunting rabbit';
+        preserveThought();
+        s.targetEntityId = bestPrey.id;
+        s.targetX = bestPrey.x;
+        s.targetZ = bestPrey.z;
+        s.actionTimer = 16;
+        return;
+      }
+    }
+
+    if (dir.focus === 'stoke_fire') {
+      const fire = householdCampfire || activeCampfire;
+      if (fire && s.inventory.wood > 0) {
+        s.action = 'warming';
+        s.actionLabel = fire.fuel <= 5 ? 'Relighting campfire' : 'Tending the hearth';
+        preserveThought();
+        s.targetEntityId = fire.id;
+        s.targetX = fire.x;
+        s.targetZ = fire.z;
+        s.actionTimer = 60;
+        return;
+      }
+      const tree = findNearestResource(
+        s,
+        ctx.resources,
+        (r) => (r.kind === 'pine' || r.kind === 'oak') && r.amount > 0
+      );
+      if (tree) {
+        s.action = 'chopping';
+        s.actionLabel = 'Gathering firewood';
+        preserveThought();
+        s.targetEntityId = tree.id;
+        s.targetX = tree.x;
+        s.targetZ = tree.z;
+        s.actionTimer = 46;
+        return;
+      }
+    }
+
+    if (dir.focus === 'rest') {
+      if (bestHome) {
+        s.action = 'sleeping';
+        s.actionLabel = `Resting in ${STRUCTURE_BLUEPRINTS[bestHome.kind].name}`;
+        preserveThought();
+        s.targetEntityId = bestHome.id;
+        s.targetX = bestHome.x;
+        s.targetZ = bestHome.z;
+        return;
+      }
+      if (activeCampfire) {
+        s.action = 'warming';
+        s.actionLabel = 'Relaxing by campfire';
+        preserveThought();
+        s.targetEntityId = activeCampfire.id;
+        s.targetX = activeCampfire.x;
+        s.targetZ = activeCampfire.z;
+        s.actionTimer = 90;
+        return;
+      }
+    }
+
+    if (dir.focus === 'explore') {
+      for (let i = 0; i < 14; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const r = 10 + Math.random() * 22;
+        const wx = s.homeX + Math.cos(a) * r;
+        const wz = s.homeZ + Math.sin(a) * r;
+        if (isWalkable(wx, wz) && Math.hypot(wx, wz) < PLAYABLE_RADIUS - 3) {
+          s.action = 'wandering';
+          s.actionLabel = 'Scouting the valley';
+          preserveThought();
+          s.targetEntityId = null;
+          s.targetX = wx;
+          s.targetZ = wz;
+          s.actionTimer = 42;
+          return;
+        }
+      }
+    }
+    // 'build' and 'craft' fall naturally into Priorities 4.5 and 8 right below!
+  }
+
   // Priority 4: Grab nearby God-dropped supply crates
   const nearbyCrate = findNearestResource(
     s,
@@ -2577,6 +3239,78 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       s.targetX = peer.x;
       s.targetZ = peer.z;
       s.actionTimer = 60;
+      return;
+    }
+  }
+
+  // Priority 7.6: Spontaneous Free-Will Whims (Dance, Heckle, Streak, or Slack Off!)
+  if (
+    !ctx.isOfflineCatchup &&
+    s.needs.hunger > 55 &&
+    s.needs.warmth > 55 &&
+    s.needs.energy > 45 &&
+    Math.random() < 0.085
+  ) {
+    const whim = Math.random();
+    const peers = ctx.allSurvivors.filter(
+      (o) => o.id !== s.id && o.alive && o.action !== 'sleeping' && o.action !== 'fleeing'
+    );
+    if (whim < 0.34) {
+      s.action = 'dancing';
+      s.actionLabel = 'Dancing around';
+      s.thought = 'Just felt like cutting loose and dancing in the grass!';
+      setSpeech(s, 'Watch this footwork!', 12);
+      s.targetEntityId = null;
+      s.targetX = s.x;
+      s.targetZ = s.z;
+      s.actionTimer = 24;
+      return;
+    } else if (whim < 0.62 && peers.length > 0 && s.socialCooldown <= 0) {
+      const targetPeer =
+        peers.sort((a, b) => (s.relationships[a.id] ?? 0) - (s.relationships[b.id] ?? 0))[0];
+      s.action = 'heckling';
+      s.actionLabel = `Going to heckle ${targetPeer.name}`;
+      s.thought = `Feeling petty—going over to give ${targetPeer.name} a hard time.`;
+      s.targetEntityId = targetPeer.id;
+      s.targetX = targetPeer.x;
+      s.targetZ = targetPeer.z;
+      s.actionTimer = 50;
+      return;
+    } else if (whim < 0.82 && ctx.temperatureC >= 8) {
+      if (!s.isStreaking) {
+        s.isStreaking = true;
+        ctx.addChronicle(
+          `${s.name} impulsively stripped off their clothes and started streaking around camp!`,
+          'neutral'
+        );
+      }
+      s.action = 'streaking';
+      s.actionLabel = 'Streaking carefree';
+      s.thought = 'Forget chores and forget tunics—running wild and free!';
+      setSpeech(s, 'WOOHOO! Free as the wind!', 13);
+      s.targetEntityId = null;
+      for (let i = 0; i < 10; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const r = 5 + Math.random() * 11;
+        const wx = s.homeX + Math.cos(a) * r;
+        const wz = s.homeZ + Math.sin(a) * r;
+        if (isWalkable(wx, wz) && Math.hypot(wx, wz) < PLAYABLE_RADIUS - 3) {
+          s.targetX = wx;
+          s.targetZ = wz;
+          break;
+        }
+      }
+      s.actionTimer = 28;
+      return;
+    } else {
+      s.action = 'slacking';
+      s.actionLabel = 'Slacking off';
+      s.thought = 'Everyone else can chop trees. I am watching the clouds.';
+      setSpeech(s, 'Taking an unofficial break.', 11);
+      s.targetEntityId = null;
+      s.targetX = s.x;
+      s.targetZ = s.z;
+      s.actionTimer = 30;
       return;
     }
   }

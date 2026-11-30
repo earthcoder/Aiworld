@@ -60,7 +60,13 @@ import {
 } from './types';
 
 export interface PlayerActionResult {
-  action: 'spawnSurvivor' | 'spawnSquad' | 'renameSurvivor' | 'renameZone' | 'claimZone';
+  action:
+    | 'spawnSurvivor'
+    | 'spawnSquad'
+    | 'renameSurvivor'
+    | 'renameZone'
+    | 'claimZone'
+    | 'disbandTribe';
   ok: boolean;
   error?: string;
   survivorId?: string;
@@ -139,7 +145,7 @@ interface PersistedWorld {
   snowCover: number;
   iceCover: number;
   idCounter: number;
-  survivor: SurvivorState;
+  survivor: SurvivorState | null;
   survivors?: SurvivorState[];
   homeZones?: HomeZone[];
   resources: WorldResource[];
@@ -218,7 +224,7 @@ export class HearthvaleEngine {
   private perimeterCrowns: THREE.InstancedMesh | null = null;
   private survivorRigs = new Map<
     string,
-    { rig: SurvivorRig; vx: number; vz: number; facing: number; tunicColor: string }
+    { rig: SurvivorRig; vx: number; vz: number; facing: number; appearanceKey: string }
   >();
   private wildlifeRigs = new Map<
     string,
@@ -624,7 +630,11 @@ export class HearthvaleEngine {
                   ? 'spawnSquad'
                   : msg.action === 'renameSurvivor'
                     ? 'renameSurvivor'
-                    : 'spawnSurvivor';
+                    : msg.action === 'renameZone'
+                      ? 'renameZone'
+                      : msg.action === 'disbandTribe'
+                        ? 'disbandTribe'
+                        : 'spawnSurvivor';
             const survivorIds = Array.isArray(msg.survivorIds)
               ? (msg.survivorIds as string[])
               : undefined;
@@ -677,7 +687,7 @@ export class HearthvaleEngine {
     return false;
   }
 
-  private get activeSurvivor(): SurvivorState {
+  private get activeSurvivor(): SurvivorState | null {
     const found = this.survivors.find((s) => s.id === this.selectedSurvivorId);
     if (found) return found;
     const firstAlive = this.survivors.find((s) => s.alive);
@@ -689,10 +699,8 @@ export class HearthvaleEngine {
       this.selectedSurvivorId = this.survivors[0].id;
       return this.survivors[0];
     }
-    const fallback = createInitialSurvivor(1, { name: 'Alden', tunicColor: RESIDENT_TUNIC_PALETTE[0] });
-    this.survivors = [fallback];
-    this.selectedSurvivorId = fallback.id;
-    return fallback;
+    this.selectedSurvivorId = '';
+    return null;
   }
 
   private getLocalBlockingHomeZone(x: number, z: number, margin = 0): HomeZone | null {
@@ -722,13 +730,17 @@ export class HearthvaleEngine {
     const keepIds = new Set<string>();
     for (const s of this.survivors) {
       keepIds.add(s.id);
+      const app = s.appearance;
+      const appearanceKey = app
+        ? `${app.tunicColor}|${app.skinColor}|${app.hairColor}|${app.hairStyle}|${app.hatStyle}`
+        : s.tunicColor;
       const existing = this.survivorRigs.get(s.id);
-      if (!existing || existing.tunicColor !== s.tunicColor) {
+      if (!existing || existing.appearanceKey !== appearanceKey) {
         if (existing) {
           this.scene.remove(existing.rig.root);
           existing.rig.disposeCustom();
         }
-        const rig = buildSurvivorRig(this.materials, s.tunicColor);
+        const rig = buildSurvivorRig(this.materials, app ?? s.tunicColor);
         rig.root.userData = { entityKind: 'survivor', entityId: s.id };
         this.scene.add(rig.root);
         this.survivorRigs.set(s.id, {
@@ -736,7 +748,7 @@ export class HearthvaleEngine {
           vx: s.x,
           vz: s.z,
           facing: s.facing,
-          tunicColor: s.tunicColor,
+          appearanceKey,
         });
       } else if (snapVisuals) {
         existing.vx = s.x;
@@ -975,10 +987,11 @@ export class HearthvaleEngine {
       prevPhases.set(prev.id, { walk: prev.walkCycle, swing: prev.workSwingPhase });
     }
 
-    const incoming =
-      Array.isArray(state.survivors) && state.survivors.length > 0
-        ? state.survivors.map((s) => normalizeSurvivorState(s))
-        : [normalizeSurvivorState(state.survivor)];
+    const incoming = Array.isArray(state.survivors)
+      ? state.survivors.map((s, idx) => normalizeSurvivorState(s, idx))
+      : state.survivor
+        ? [normalizeSurvivorState(state.survivor, 0)]
+        : [];
 
     if (!isInit) {
       for (const s of incoming) {
@@ -994,7 +1007,8 @@ export class HearthvaleEngine {
     this.leaderId = state.leaderId ?? this.survivors.find((s) => s.isLeader && s.alive)?.id ?? null;
     this.wildlife = Array.isArray(state.wildlife) ? state.wildlife : [];
     if (!this.survivors.some((s) => s.id === this.selectedSurvivorId)) {
-      this.selectedSurvivorId = (this.survivors.find((s) => s.alive) ?? this.survivors[0]).id;
+      const nextSelected = this.survivors.find((s) => s.alive) ?? this.survivors[0] ?? null;
+      this.selectedSurvivorId = nextSelected ? nextSelected.id : '';
     }
 
     this.reconcileSurvivorRigs(isInit);
@@ -1002,9 +1016,9 @@ export class HearthvaleEngine {
     this.syncHomeZoneMeshes(false);
 
     const anyAliveNow = this.survivors.some((s) => s.alive);
-    if (this.phase === 'playing' && !anyAliveNow && prevAnyAlive) {
+    if (this.phase === 'playing' && this.survivors.length > 0 && !anyAliveNow && prevAnyAlive) {
       this.phase = 'fallen';
-    } else if (this.phase === 'fallen' && anyAliveNow) {
+    } else if (this.phase === 'fallen' && (anyAliveNow || this.survivors.length === 0)) {
       this.phase = 'playing';
     }
 
@@ -1444,12 +1458,14 @@ export class HearthvaleEngine {
       this.snowCover = saved.snowCover || 0;
       this.iceCover = saved.iceCover || 0;
       this.idCounter = saved.idCounter || 100;
-      const restoredSurvivors =
-        Array.isArray(saved.survivors) && saved.survivors.length > 0
-          ? saved.survivors.map((s) => normalizeSurvivorState(s))
-          : [normalizeSurvivorState(saved.survivor)];
+      const restoredSurvivors = Array.isArray(saved.survivors)
+        ? saved.survivors.map((s, idx) => normalizeSurvivorState(s, idx))
+        : saved.survivor
+          ? [normalizeSurvivorState(saved.survivor, 0)]
+          : [];
       this.survivors = restoredSurvivors;
-      this.selectedSurvivorId = (this.survivors.find((s) => s.alive) ?? this.survivors[0]).id;
+      const firstPick = this.survivors.find((s) => s.alive) ?? this.survivors[0] ?? null;
+      this.selectedSurvivorId = firstPick ? firstPick.id : '';
       this.homeZones = Array.isArray(saved.homeZones) ? saved.homeZones : [];
       this.chronicle = Array.isArray(saved.chronicle) ? saved.chronicle : [];
       if (saved.lastCoords && (saved.coordsSource === 'manual' || saved.coordsSource === 'gps')) {
@@ -1516,6 +1532,7 @@ export class HearthvaleEngine {
 
   private simulateOfflineElapsed(totalSimSec: number) {
     const lead = this.activeSurvivor;
+    if (!lead) return;
     const prevStructures = lead.structuresBuilt;
     const stepSize = 30; // 30-second autonomous catch-up chunks
     let remaining = totalSimSec;
@@ -1699,28 +1716,10 @@ export class HearthvaleEngine {
     this.wetness = this.weather === 'rain' || this.weather === 'storm' ? 0.75 : 0;
     this.chronicle = [];
     this.inspected = null;
-    const starterDraft = rollStarterSquadDraft(['Alden', 'Mira', 'Rowan', 'Maren', 'Orin']);
-    const starterCoords: [number, number][] = [
-      [0.8, 1.4],
-      [-5.2, 2.2],
-      [5.5, -2.0],
-      [-2.8, -5.0],
-      [3.4, 5.2],
-    ];
-    this.survivors = starterDraft.map((draft, i) =>
-      createInitialSurvivor(1, {
-        id: this.nextId('survivor'),
-        name: draft.name,
-        x: starterCoords[i][0],
-        z: starterCoords[i][1],
-        tunicColor: draft.tunicColor,
-        householdId: 'hh_founders',
-        traits: draft.traits,
-      })
-    );
+    this.survivors = [];
     this.leaderId = null;
     this.electionTimer = 75;
-    this.selectedSurvivorId = this.survivors[0].id;
+    this.selectedSurvivorId = '';
     this.homeZones = [];
     this.wildlife = [];
     const spawnAnimal = (kind: WildlifeKind, count: number) => {
@@ -1978,6 +1977,7 @@ export class HearthvaleEngine {
         type: 'player:spawnSquad',
         members: draft.members,
         tunicColor: draft.tunicColor,
+        zoneColor: draft.tunicColor,
         zoneLabel: draft.zoneLabel,
         ...(hasCoords ? { x, z } : {}),
       });
@@ -2011,9 +2011,15 @@ export class HearthvaleEngine {
     });
   }
 
+  public requestDisbandTribe(): boolean {
+    this.sound.unlock();
+    return this.sendToServer({ type: 'player:disbandTribe' });
+  }
+
   public startGame() {
     this.sound.unlock();
-    this.phase = this.survivors.some((s) => s.alive) ? 'playing' : 'fallen';
+    const allDead = this.survivors.length > 0 && !this.survivors.some((s) => s.alive);
+    this.phase = allDead ? 'fallen' : 'playing';
     this.pushHud(true);
   }
 
@@ -2120,8 +2126,12 @@ export class HearthvaleEngine {
       return;
     }
     const lead = this.activeSurvivor;
-    const nextGen = lead.generation + 1;
-    const reborn = createInitialSurvivor(nextGen, { x: 1.2, z: 1.6, tunicColor: lead.tunicColor });
+    const nextGen = (lead?.generation ?? 0) + 1;
+    const reborn = createInitialSurvivor(nextGen, {
+      x: 1.2,
+      z: 1.6,
+      tunicColor: lead?.tunicColor ?? RESIDENT_TUNIC_PALETTE[0],
+    });
     this.survivors = [reborn, ...this.survivors.filter((s) => s.alive)];
     this.selectedSurvivorId = reborn.id;
     this.reconcileSurvivorRigs(true);
@@ -2202,10 +2212,12 @@ export class HearthvaleEngine {
       this.spawnResource(kind, x, z, true, false);
       this.godVfx.triggerBlessing(kind, x, z);
       this.sound.playBless(1.0);
-      lead.blessingsReceived++;
-      if (Math.hypot(lead.x - x, lead.z - z) < 15 && lead.alive) {
-        lead.thought = 'A towering tree sprouted right before my eyes!';
-        lead.needs.mood = Math.min(100, lead.needs.mood + 6);
+      if (lead) {
+        lead.blessingsReceived++;
+        if (Math.hypot(lead.x - x, lead.z - z) < 15 && lead.alive) {
+          lead.thought = 'A towering tree sprouted right before my eyes!';
+          lead.needs.mood = Math.min(100, lead.needs.mood + 6);
+        }
       }
       this.addChronicle(`A lush ${kind === 'pine' ? 'pine' : 'oak'} tree sprouted in the meadow.`, 'blessing');
       this.saveWorldState();
@@ -2217,10 +2229,12 @@ export class HearthvaleEngine {
       this.spawnResource('berries', x, z, true, false);
       this.godVfx.triggerBlessing('berries', x, z);
       this.sound.playBless(1.18);
-      lead.blessingsReceived++;
-      if (lead.alive) {
-        lead.thought = 'Fresh berry bushes bloomed nearby! I will not starve.';
-        lead.needs.mood = Math.min(100, lead.needs.mood + 9);
+      if (lead) {
+        lead.blessingsReceived++;
+        if (lead.alive) {
+          lead.thought = 'Fresh berry bushes bloomed nearby! I will not starve.';
+          lead.needs.mood = Math.min(100, lead.needs.mood + 9);
+        }
       }
       this.addChronicle(`A wild berry bush blossomed in the valley.`, 'blessing');
       this.saveWorldState();
@@ -2242,7 +2256,7 @@ export class HearthvaleEngine {
       this.spawnResource('crate', x, z, true, false);
       this.godVfx.triggerBlessing('crate', x, z);
       this.sound.playBless(1.32);
-      if (lead.alive) {
+      if (lead && lead.alive) {
         lead.thought = 'A supply crate fell from the heavens! I should open it.';
         lead.decisionCooldown = 0;
       }
@@ -3109,9 +3123,10 @@ export class HearthvaleEngine {
       this.campfireLight.intensity = 0;
     }
 
+    const activeS = this.activeSurvivor;
     const torchBearer =
-      (this.activeSurvivor.alive && this.activeSurvivor.toolVisual === 'torch'
-        ? this.activeSurvivor
+      (activeS && activeS.alive && activeS.toolVisual === 'torch'
+        ? activeS
         : this.survivors.find((s) => s.alive && s.toolVisual === 'torch')) || null;
     if (torchBearer) {
       const sy = groundHeightAt(torchBearer.x, torchBearer.z);
@@ -3126,7 +3141,7 @@ export class HearthvaleEngine {
   }
 
   private syncSurvivorMesh(dt: number) {
-    const selectedId = this.activeSurvivor.id;
+    const selectedId = this.activeSurvivor?.id ?? '';
     for (const s of this.survivors) {
       const entry = this.survivorRigs.get(s.id);
       if (!entry) continue;
@@ -3502,7 +3517,7 @@ export class HearthvaleEngine {
     }
 
     const targetS = this.activeSurvivor;
-    if (this.followSurvivor && targetS.alive) {
+    if (this.followSurvivor && targetS && targetS.alive) {
       const gy = groundHeightAt(targetS.x, targetS.z);
       _vec3b.set(targetS.x, gy + 1.2, targetS.z);
       const prevTargetX = this.controls.target.x;
@@ -3865,8 +3880,8 @@ export class HearthvaleEngine {
 
     const { points: climateForecast, advisory: climateAdvisory } = this.buildClimateForecast();
     const tempC = this.computeCurrentTemperatureC();
-    const friendsCount = Object.values(s.relationships || {}).filter((v) => v >= 20).length;
-    const rivalsCount = Object.values(s.relationships || {}).filter((v) => v <= -25).length;
+    const friendsCount = s ? Object.values(s.relationships || {}).filter((v) => v >= 20).length : 0;
+    const rivalsCount = s ? Object.values(s.relationships || {}).filter((v) => v <= -25).length : 0;
     const leaderObj = this.survivors.find((res) => res.alive && (res.isLeader || res.id === this.leaderId));
 
     this.onHudUpdate({
@@ -3897,14 +3912,16 @@ export class HearthvaleEngine {
       zoneNotice: this.zoneNotice,
       followSurvivor: this.followSurvivor,
       muted: this.sound.isMuted(),
-      selectedSurvivorId: s.id,
+      selectedSurvivorId: s?.id ?? '',
       leaderId: leaderObj?.id ?? null,
       leaderName: leaderObj?.name ?? null,
       survivorsSummary: this.survivors.map((res) => ({
         id: res.id,
         name: res.name,
+        nickname: res.nickname,
         alive: res.alive,
         tunicColor: res.tunicColor,
+        appearance: res.appearance,
         ownerUid: res.ownerUid,
         ownerName: res.ownerName,
         partnerName: res.partnerName,
@@ -3915,40 +3932,44 @@ export class HearthvaleEngine {
         isLeader: Boolean(res.isLeader),
       })),
       homeZones: this.homeZones,
-      survivor: {
-        id: s.id,
-        name: s.name,
-        generation: s.generation,
-        tunicColor: s.tunicColor,
-        householdId: s.householdId,
-        partnerName: s.partnerName,
-        ownerUid: s.ownerUid,
-        ownerName: s.ownerName,
-        friendsCount,
-        rivalsCount,
-        traits: s.traits ?? [],
-        job: s.job ?? 'unassigned',
-        isLeader: Boolean(s.isLeader),
-        toolTier: s.toolTier ?? 0,
-        hasSpear: Boolean(s.hasSpear),
-        hasFurCloak: Boolean(s.hasFurCloak),
-        hasMobilityAid: Boolean(s.hasMobilityAid),
-        speechText: s.speechText ?? null,
-        alive: s.alive,
-        causeOfDeath: s.causeOfDeath,
-        action: s.action,
-        actionLabel: s.actionLabel,
-        thought: s.thought,
-        stage: s.stage,
-        stageName: s.stageName,
-        ageDays: s.ageDays,
-        structuresBuilt: s.structuresBuilt,
-        disastersEndured: s.disastersEndured,
-        blessingsReceived: s.blessingsReceived,
-        needs: { ...s.needs },
-        inventory: { ...s.inventory },
-        skills: { ...s.skills },
-      },
+      survivor: s
+        ? {
+            id: s.id,
+            name: s.name,
+            nickname: s.nickname,
+            generation: s.generation,
+            tunicColor: s.tunicColor,
+            appearance: s.appearance,
+            householdId: s.householdId,
+            partnerName: s.partnerName,
+            ownerUid: s.ownerUid,
+            ownerName: s.ownerName,
+            friendsCount,
+            rivalsCount,
+            traits: s.traits ?? [],
+            job: s.job ?? 'unassigned',
+            isLeader: Boolean(s.isLeader),
+            toolTier: s.toolTier ?? 0,
+            hasSpear: Boolean(s.hasSpear),
+            hasFurCloak: Boolean(s.hasFurCloak),
+            hasMobilityAid: Boolean(s.hasMobilityAid),
+            speechText: s.speechText ?? null,
+            alive: s.alive,
+            causeOfDeath: s.causeOfDeath,
+            action: s.action,
+            actionLabel: s.actionLabel,
+            thought: s.thought,
+            stage: s.stage,
+            stageName: s.stageName,
+            ageDays: s.ageDays,
+            structuresBuilt: s.structuresBuilt,
+            disastersEndured: s.disastersEndured,
+            blessingsReceived: s.blessingsReceived,
+            needs: { ...s.needs },
+            inventory: { ...s.inventory },
+            skills: { ...s.skills },
+          }
+        : null,
       settlement: {
         completedStructures,
         treeCount: this.resources.filter((r) => r.kind === 'pine' || r.kind === 'oak').length,
@@ -3964,9 +3985,9 @@ export class HearthvaleEngine {
         profile: null,
         worldName: 'Hearthvale Valley',
         playableRadius: PLAYABLE_RADIUS,
-        survivorX: s.x,
-        survivorZ: s.z,
-        survivorFacing: s.facing,
+        survivorX: s?.x ?? 0,
+        survivorZ: s?.z ?? 0,
+        survivorFacing: s?.facing ?? 0,
         survivors: this.survivors.map((res) => ({
           id: res.id,
           name: res.name,
@@ -3974,7 +3995,7 @@ export class HearthvaleEngine {
           z: res.z,
           tunicColor: res.tunicColor,
           alive: res.alive,
-          selected: res.id === s.id,
+          selected: Boolean(s && res.id === s.id),
           ownerName: res.ownerName,
         })),
         homeZones: this.homeZones,
@@ -3993,6 +4014,10 @@ export class HearthvaleEngine {
 
   private inspectSurvivorQuiet(id?: string) {
     const s = (id ? this.survivors.find((item) => item.id === id) : null) ?? this.activeSurvivor;
+    if (!s) {
+      this.inspected = null;
+      return;
+    }
     const traitLabels = (s.traits ?? [])
       .map((t) => TRAIT_CATALOG[t]?.name)
       .filter(Boolean)

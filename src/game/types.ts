@@ -196,10 +196,27 @@ export interface WildlifeEntity {
   alive: boolean;
 }
 
+export type HairStyle = 'short' | 'long' | 'bun' | 'mohawk' | 'wild' | 'bald';
+export type HatStyle = 'none' | 'explorer' | 'hood' | 'beanie' | 'headband';
+
+export interface SettlerAppearance {
+  skinColor: string;
+  hairColor: string;
+  hairStyle: HairStyle;
+  hatStyle: HatStyle;
+  tunicColor: string;
+}
+
 export interface SquadMemberDraft {
   name: string;
+  nickname?: string;
+  age?: number;
+  childhood?: string;
+  adulthood?: string;
   traits: TraitId[];
   tunicColor: string;
+  appearance?: SettlerAppearance;
+  startingSkills?: Partial<SurvivorSkills>;
 }
 
 export type PlacementMode = 'none' | 'spawn_agent' | 'claim_zone';
@@ -285,8 +302,13 @@ export interface SurvivorSkills {
 export interface SurvivorState {
   id: string;
   name: string;
+  nickname?: string;
+  startAge?: number;
+  childhood?: string;
+  adulthood?: string;
   generation: number;
   tunicColor: string;
+  appearance?: SettlerAppearance;
   householdId: string;
   homeX: number;
   homeZ: number;
@@ -464,8 +486,10 @@ export interface HudMapData {
 export interface HudSurvivorSummary {
   id: string;
   name: string;
+  nickname?: string;
   alive: boolean;
   tunicColor: string;
+  appearance?: SettlerAppearance;
   ownerUid: string | null;
   ownerName: string | null;
   partnerName: string | null;
@@ -509,8 +533,10 @@ export interface HudSnapshot {
   survivor: {
     id: string;
     name: string;
+    nickname?: string;
     generation: number;
     tunicColor: string;
+    appearance?: SettlerAppearance;
     householdId: string;
     traits: TraitId[];
     job: AIJobRole;
@@ -539,7 +565,7 @@ export interface HudSnapshot {
     needs: SurvivorNeeds;
     inventory: SurvivorInventory;
     skills: SurvivorSkills;
-  };
+  } | null;
   settlement: {
     completedStructures: number;
     treeCount: number;
@@ -795,7 +821,7 @@ export interface ServerWorldState {
   savedCoords: { lat: number; lng: number } | null;
   mapProfile?: RealMapProfile | null;
   liveWeather: LiveWeatherPayload | null;
-  survivor: SurvivorState;
+  survivor: SurvivorState | null;
   survivors: SurvivorState[];
   wildlife: WildlifeEntity[];
   leaderId: string | null;

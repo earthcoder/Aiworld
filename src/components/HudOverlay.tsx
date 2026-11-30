@@ -203,191 +203,209 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
           <span className="truncate">{displayCondition}</span>
         </div>
 
-        {/* Resident switcher, identity, stage & autonomous task */}
-        <div className="flex items-center justify-between gap-2 text-sm mb-1">
-          <div className="flex items-center gap-1.5 min-w-0">
-            {hud.survivorsSummary.length > 1 && (
-              <button
-                type="button"
-                onClick={() => onCycleSurvivor(-1)}
-                title="Previous resident ([)"
-                aria-label="Previous resident"
-                className="p-0.5 rounded bg-[#232a26] hover:bg-[#313b35] text-[#c8c4b8] hover:text-white cursor-pointer shrink-0"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" />
-              </button>
-            )}
-            <span
-              className="w-2.5 h-2.5 rounded-sm shrink-0 border border-white/25"
-              style={{ backgroundColor: s.tunicColor }}
-            />
-            <span
-              className="font-semibold text-[#f7f4ec] whitespace-nowrap flex items-center gap-1"
-              style={{ fontFamily: 'var(--font-display)' }}
+        {/* Resident switcher & meters OR pristine valley Found Tribe callout */}
+        {!s ? (
+          <div className="pt-1 space-y-2">
+            <p className="text-xs text-[#c9c5b8] leading-snug">
+              Pristine wilderness valley · 10 open clearings · {hud.settlement.wildlifeCount ?? 0} roaming wildlife.
+            </p>
+            <button
+              type="button"
+              onClick={onTogglePlayerModal}
+              className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-lg bg-[#e5a94c] hover:bg-[#eeb863] text-[#171510] font-semibold text-xs transition-colors cursor-pointer"
             >
-              {s.isLeader && (
-                <Crown className="w-3.5 h-3.5 text-[#e5b869] shrink-0" aria-label="Elected Leader" />
-              )}
-              <span>{s.name}</span>
-            </span>
-            {hud.survivorsSummary.length > 1 && (
-              <>
-                <span className="text-[11px] font-mono tabular-nums text-[#9c998d] shrink-0">
-                  {Math.max(
-                    1,
-                    hud.survivorsSummary.findIndex((item) => item.id === hud.selectedSurvivorId) + 1
-                  )}
-                  /{hud.survivorsSummary.length}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => onCycleSurvivor(1)}
-                  title="Next resident (])"
-                  aria-label="Next resident"
-                  className="p-0.5 rounded bg-[#232a26] hover:bg-[#313b35] text-[#c8c4b8] hover:text-white cursor-pointer shrink-0"
-                >
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </button>
-              </>
-            )}
-            <span className="text-xs text-[#9c998d]" aria-hidden="true">·</span>
-            <span className="text-xs text-[#e5b869] whitespace-nowrap">
-              {s.isLeader ? 'Elected Leader' : JOB_LABELS[s.job ?? 'unassigned']}
-            </span>
-            <span className="text-xs text-[#9c998d]" aria-hidden="true">·</span>
-            <span className="text-xs text-[#d6d2c6] truncate">{s.actionLabel}</span>
+              <Users className="w-3.5 h-3.5" />
+              <span>Pick Zone & Customize Your 5 Settlers</span>
+            </button>
           </div>
-        </div>
-
-        {/* Traits & Crafted Gear (Unboxed, clean ·-separated text) */}
-        {(s.traits?.length > 0 || s.toolTier > 0 || s.hasSpear || s.hasFurCloak || s.hasMobilityAid) && (
-          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] mb-1">
-            {(s.traits ?? []).map((t, idx) => {
-              const info = TRAIT_CATALOG[t];
-              const cls =
-                info?.category === 'challenge'
-                  ? 'text-[#f0a39c]'
-                  : info?.category === 'skill'
-                    ? 'text-[#9ee0b1]'
-                    : 'text-[#ebd083]';
-              return (
-                <React.Fragment key={t}>
-                  {idx > 0 && <span className="text-[#6f6d65]" aria-hidden="true">·</span>}
-                  <span className={cls} title={info?.summary}>
-                    {info?.name || t}
-                  </span>
-                </React.Fragment>
-              );
-            })}
-            {(s.toolTier > 0 || s.hasSpear || s.hasFurCloak || s.hasMobilityAid) && (
-              <>
-                <span className="text-[#6f6d65]" aria-hidden="true">·</span>
-                <span className="text-[#b5c9d8]">
-                  {[
-                    s.toolTier >= 2 ? 'Iron Tools' : s.toolTier === 1 ? 'Stone Tools' : null,
-                    s.hasSpear ? 'Spear' : null,
-                    s.hasFurCloak ? 'Fur Cloak' : null,
-                    s.hasMobilityAid ? 'Mobility Aid' : null,
-                  ]
-                    .filter(Boolean)
-                    .join(', ')}
-                </span>
-              </>
-            )}
-          </div>
-        )}
-
-        {/* Partner / Rivals / Leader / Player-Owner subtle metadata row */}
-        {(s.partnerName || s.rivalsCount > 0 || s.ownerName || (hud.leaderName && !s.isLeader)) && (
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[#b9b6aa] mb-1">
-            {s.partnerName && (
-              <span className="flex items-center gap-1 text-[#efb3c8]">
-                <Heart className="w-3 h-3 shrink-0" />
-                <span>Partner: {s.partnerName}</span>
-              </span>
-            )}
-            {s.rivalsCount > 0 && (
-              <span className="flex items-center gap-1 text-[#ef857d]">
-                <Swords className="w-3 h-3 shrink-0" />
-                <span>
-                  {s.rivalsCount} {s.rivalsCount === 1 ? 'Rival' : 'Rivals'}
-                </span>
-              </span>
-            )}
-            {hud.leaderName && !s.isLeader && (
-              <span className="flex items-center gap-1 text-[#e5b869]">
-                <Crown className="w-3 h-3 shrink-0" />
-                <span>Leader: {hud.leaderName}</span>
-              </span>
-            )}
-            {s.ownerName && (
-              <span className="flex items-center gap-1 text-[#9ee0b1] truncate">
-                <Shield className="w-3 h-3 shrink-0" />
-                <span className="truncate">Squad: {s.ownerName}</span>
-              </span>
-            )}
-          </div>
-        )}
-
-        {/* Live Speech or Autonomous Thought line */}
-        <p className="text-xs leading-snug line-clamp-1 mb-2">
-          {s.speechText ? (
-            <span className="text-[#f4e2b8]">“{s.speechText}”</span>
-          ) : (
-            <span className="text-[#a9a69a]">“{s.thought}”</span>
-          )}
-        </p>
-
-        {/* Active Real-Time Construction Progress (Shown only when building) */}
-        {hud.activeBuildStatus && (
-          <div className="flex items-center gap-1.5 text-[11px] text-[#ebd083] font-mono tabular-nums mb-2 truncate">
-            <Hammer className="w-3 h-3 shrink-0" />
-            <span className="truncate">{hud.activeBuildStatus}</span>
-          </div>
-        )}
-
-        {/* Compact Vital Meters with explicit labels & tabular numbers */}
-        <div className="grid grid-cols-6 gap-1.5 mb-2">
-          {(
-            [
-              { key: 'health', label: 'Health', val: s.needs.health },
-              { key: 'hunger', label: 'Food', val: s.needs.hunger },
-              { key: 'warmth', label: 'Warmth', val: s.needs.warmth },
-              { key: 'energy', label: 'Energy', val: s.needs.energy },
-              { key: 'mood', label: 'Mood', val: s.needs.mood },
-              { key: 'social', label: 'Social', val: s.needs.social },
-            ] as const
-          ).map((m) => (
-            <div key={m.key} className="min-w-0">
-              <div className="flex items-center justify-between text-[10px] mb-1">
-                <span className="text-[#b3b0a4] truncate">{m.label}</span>
-                <span className="font-mono tabular-nums text-[#e6e2d6]">
-                  {Math.round(m.val)}
-                </span>
-              </div>
-              <div className="h-1.5 w-full rounded-full bg-[#2a302c] overflow-hidden">
-                <div
-                  className={`h-full rounded-full transition-transform duration-150 origin-left ${meterColor(
-                    m.val,
-                    m.key
-                  )}`}
-                  style={{ transform: `scaleX(${Math.max(0.02, m.val / 100)})` }}
+        ) : (
+          <>
+            <div className="flex items-center justify-between gap-2 text-sm mb-1">
+              <div className="flex items-center gap-1.5 min-w-0">
+                {hud.survivorsSummary.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => onCycleSurvivor(-1)}
+                    title="Previous resident ([)"
+                    aria-label="Previous resident"
+                    className="p-0.5 rounded bg-[#232a26] hover:bg-[#313b35] text-[#c8c4b8] hover:text-white cursor-pointer shrink-0"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                <span
+                  className="w-2.5 h-2.5 rounded-sm shrink-0 border border-white/25"
+                  style={{ backgroundColor: s.tunicColor }}
                 />
+                <span
+                  className="font-semibold text-[#f7f4ec] whitespace-nowrap flex items-center gap-1"
+                  style={{ fontFamily: 'var(--font-display)' }}
+                >
+                  {s.isLeader && (
+                    <Crown className="w-3.5 h-3.5 text-[#e5b869] shrink-0" aria-label="Elected Leader" />
+                  )}
+                  <span>{s.name}</span>
+                </span>
+                {hud.survivorsSummary.length > 1 && (
+                  <>
+                    <span className="text-[11px] font-mono tabular-nums text-[#9c998d] shrink-0">
+                      {Math.max(
+                        1,
+                        hud.survivorsSummary.findIndex((item) => item.id === hud.selectedSurvivorId) + 1
+                      )}
+                      /{hud.survivorsSummary.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onCycleSurvivor(1)}
+                      title="Next resident (])"
+                      aria-label="Next resident"
+                      className="p-0.5 rounded bg-[#232a26] hover:bg-[#313b35] text-[#c8c4b8] hover:text-white cursor-pointer shrink-0"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </>
+                )}
+                <span className="text-xs text-[#9c998d]" aria-hidden="true">·</span>
+                <span className="text-xs text-[#e5b869] whitespace-nowrap">
+                  {s.isLeader ? 'Elected Leader' : JOB_LABELS[s.job ?? 'unassigned']}
+                </span>
+                <span className="text-xs text-[#9c998d]" aria-hidden="true">·</span>
+                <span className="text-xs text-[#d6d2c6] truncate">{s.actionLabel}</span>
               </div>
             </div>
-          ))}
-        </div>
 
-        {/* Unboxed carried inventory & valley counts */}
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#a8a599] font-mono tabular-nums pt-1 border-t border-[#f3f1ea]/8">
-          <span>
-            Wood {s.inventory.wood} · Stone {s.inventory.stone} · Ore {s.inventory.ore ?? 0} · Food{' '}
-            {s.inventory.food} · Hide {s.inventory.hide ?? 0}
-          </span>
-          <span>
-            Built {hud.settlement.completedStructures} · Wild {hud.settlement.wildlifeCount ?? 0}
-          </span>
-        </div>
+            {/* Traits & Crafted Gear (Unboxed, clean ·-separated text) */}
+            {(s.traits?.length > 0 || s.toolTier > 0 || s.hasSpear || s.hasFurCloak || s.hasMobilityAid) && (
+              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] mb-1">
+                {(s.traits ?? []).map((t, idx) => {
+                  const info = TRAIT_CATALOG[t];
+                  const cls =
+                    info?.category === 'challenge'
+                      ? 'text-[#f0a39c]'
+                      : info?.category === 'skill'
+                        ? 'text-[#9ee0b1]'
+                        : 'text-[#ebd083]';
+                  return (
+                    <React.Fragment key={t}>
+                      {idx > 0 && <span className="text-[#6f6d65]" aria-hidden="true">·</span>}
+                      <span className={cls} title={info?.summary}>
+                        {info?.name || t}
+                      </span>
+                    </React.Fragment>
+                  );
+                })}
+                {(s.toolTier > 0 || s.hasSpear || s.hasFurCloak || s.hasMobilityAid) && (
+                  <>
+                    <span className="text-[#6f6d65]" aria-hidden="true">·</span>
+                    <span className="text-[#b5c9d8]">
+                      {[
+                        s.toolTier >= 2 ? 'Iron Tools' : s.toolTier === 1 ? 'Stone Tools' : null,
+                        s.hasSpear ? 'Spear' : null,
+                        s.hasFurCloak ? 'Fur Cloak' : null,
+                        s.hasMobilityAid ? 'Mobility Aid' : null,
+                      ]
+                        .filter(Boolean)
+                        .join(', ')}
+                    </span>
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* Partner / Rivals / Leader / Player-Owner subtle metadata row */}
+            {(s.partnerName || s.rivalsCount > 0 || s.ownerName || (hud.leaderName && !s.isLeader)) && (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[#b9b6aa] mb-1">
+                {s.partnerName && (
+                  <span className="flex items-center gap-1 text-[#efb3c8]">
+                    <Heart className="w-3 h-3 shrink-0" />
+                    <span>Partner: {s.partnerName}</span>
+                  </span>
+                )}
+                {s.rivalsCount > 0 && (
+                  <span className="flex items-center gap-1 text-[#ef857d]">
+                    <Swords className="w-3 h-3 shrink-0" />
+                    <span>
+                      {s.rivalsCount} {s.rivalsCount === 1 ? 'Rival' : 'Rivals'}
+                    </span>
+                  </span>
+                )}
+                {hud.leaderName && !s.isLeader && (
+                  <span className="flex items-center gap-1 text-[#e5b869]">
+                    <Crown className="w-3 h-3 shrink-0" />
+                    <span>Leader: {hud.leaderName}</span>
+                  </span>
+                )}
+                {s.ownerName && (
+                  <span className="flex items-center gap-1 text-[#9ee0b1] truncate">
+                    <Shield className="w-3 h-3 shrink-0" />
+                    <span className="truncate">Tribe: {s.ownerName}</span>
+                  </span>
+                )}
+              </div>
+            )}
+
+            {/* Live Speech or Autonomous Thought line */}
+            <p className="text-xs leading-snug line-clamp-1 mb-2">
+              {s.speechText ? (
+                <span className="text-[#f4e2b8]">“{s.speechText}”</span>
+              ) : (
+                <span className="text-[#a9a69a]">“{s.thought}”</span>
+              )}
+            </p>
+
+            {/* Active Real-Time Construction Progress (Shown only when building) */}
+            {hud.activeBuildStatus && (
+              <div className="flex items-center gap-1.5 text-[11px] text-[#ebd083] font-mono tabular-nums mb-2 truncate">
+                <Hammer className="w-3 h-3 shrink-0" />
+                <span className="truncate">{hud.activeBuildStatus}</span>
+              </div>
+            )}
+
+            {/* Compact Vital Meters with explicit labels & tabular numbers */}
+            <div className="grid grid-cols-6 gap-1.5 mb-2">
+              {(
+                [
+                  { key: 'health', label: 'Health', val: s.needs.health },
+                  { key: 'hunger', label: 'Food', val: s.needs.hunger },
+                  { key: 'warmth', label: 'Warmth', val: s.needs.warmth },
+                  { key: 'energy', label: 'Energy', val: s.needs.energy },
+                  { key: 'mood', label: 'Mood', val: s.needs.mood },
+                  { key: 'social', label: 'Social', val: s.needs.social },
+                ] as const
+              ).map((m) => (
+                <div key={m.key} className="min-w-0">
+                  <div className="flex items-center justify-between text-[10px] mb-1">
+                    <span className="text-[#b3b0a4] truncate">{m.label}</span>
+                    <span className="font-mono tabular-nums text-[#e6e2d6]">
+                      {Math.round(m.val)}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-[#2a302c] overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-transform duration-150 origin-left ${meterColor(
+                        m.val,
+                        m.key
+                      )}`}
+                      style={{ transform: `scaleX(${Math.max(0.02, m.val / 100)})` }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Unboxed carried inventory & valley counts */}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#a8a599] font-mono tabular-nums pt-1 border-t border-[#f3f1ea]/8">
+              <span>
+                Wood {s.inventory.wood} · Stone {s.inventory.stone} · Ore {s.inventory.ore ?? 0} · Food{' '}
+                {s.inventory.food} · Hide {s.inventory.hide ?? 0}
+              </span>
+              <span>
+                Built {hud.settlement.completedStructures} · Wild {hud.settlement.wildlifeCount ?? 0}
+              </span>
+            </div>
+          </>
+        )}
       </div>
 
       {/* ====================================================================
@@ -714,7 +732,7 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
         <div className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-[#0c0f0e]/72 p-4">
           <div className="w-full max-w-md rounded-2xl bg-[#161b18] border border-[#f3f1ea]/14 p-6 text-[#f3f1ea]">
             <div className="text-xs text-[#b5b2a6] mb-1">
-              {hud.phase === 'fallen'
+              {hud.phase === 'fallen' && s
                 ? `Generation ${s.generation} · Day ${hud.day}`
                 : `Day ${hud.day} · ${hud.timeString}`}
             </div>
@@ -722,41 +740,43 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
               className="text-2xl font-semibold text-[#f7f4ec] mb-2"
               style={{ fontFamily: 'var(--font-display)' }}
             >
-              {hud.phase === 'fallen' ? `${s.name} Has Perished` : 'World Paused'}
+              {hud.phase === 'fallen' && s ? `${s.name} Has Perished` : 'World Paused'}
             </h2>
             <p className="text-sm text-[#c6c2b6] leading-relaxed mb-5">
-              {hud.phase === 'fallen'
+              {hud.phase === 'fallen' && s
                 ? `Succumbed to ${s.causeOfDeath || 'the elements'} after ${s.ageDays.toFixed(
                     1
-                  )} days in Hearthvale. Their settlement remains standing for the next soul.`
+                  )} days in Hearthvale. Their settlement remains standing for the next tribe.`
                 : 'Time stands still over the valley. Resume watching or reset Hearthvale.'}
             </p>
 
             {/* Survival Ledger */}
-            <div className="grid grid-cols-2 gap-3 py-3 border-y border-[#f3f1ea]/10 mb-6 text-xs">
-              <div>
-                <div className="text-[#9e9b90]">Era Reached</div>
-                <div className="font-medium text-[#e5b869] mt-0.5">{s.stageName}</div>
-              </div>
-              <div>
-                <div className="text-[#9e9b90]">Structures Built</div>
-                <div className="font-mono tabular-nums text-[#f3f1ea] mt-0.5">
-                  {s.structuresBuilt}
+            {s && (
+              <div className="grid grid-cols-2 gap-3 py-3 border-y border-[#f3f1ea]/10 mb-6 text-xs">
+                <div>
+                  <div className="text-[#9e9b90]">Era Reached</div>
+                  <div className="font-medium text-[#e5b869] mt-0.5">{s.stageName}</div>
+                </div>
+                <div>
+                  <div className="text-[#9e9b90]">Structures Built</div>
+                  <div className="font-mono tabular-nums text-[#f3f1ea] mt-0.5">
+                    {s.structuresBuilt}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[#9e9b90]">Blessings Received</div>
+                  <div className="font-mono tabular-nums text-[#7fd49c] mt-0.5">
+                    {s.blessingsReceived}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[#9e9b90]">Disasters Endured</div>
+                  <div className="font-mono tabular-nums text-[#ef857d] mt-0.5">
+                    {s.disastersEndured}
+                  </div>
                 </div>
               </div>
-              <div>
-                <div className="text-[#9e9b90]">Blessings Received</div>
-                <div className="font-mono tabular-nums text-[#7fd49c] mt-0.5">
-                  {s.blessingsReceived}
-                </div>
-              </div>
-              <div>
-                <div className="text-[#9e9b90]">Disasters Endured</div>
-                <div className="font-mono tabular-nums text-[#ef857d] mt-0.5">
-                  {s.disastersEndured}
-                </div>
-              </div>
-            </div>
+            )}
 
             <div className="flex items-center gap-3">
               {hud.phase === 'fallen' ? (

@@ -6,6 +6,7 @@ import {
   RESIDENT_TUNIC_PALETTE,
   rollStarterSquadDraft,
   runValleyElection,
+  sanitizeAppearance,
   stepSurvivorAI,
   stepWildlifeAI,
   SURVIVOR_NAMES,
@@ -80,7 +81,7 @@ interface PersistedServerWorld {
   coordsSource: 'manual' | 'gps' | 'auto';
   savedCoords: { lat: number; lng: number } | null;
   mapProfile?: RealMapProfile | null;
-  survivor?: SurvivorState;
+  survivor?: SurvivorState | null;
   survivors?: SurvivorState[];
   wildlife?: WildlifeEntity[];
   leaderId?: string | null;
@@ -156,7 +157,7 @@ export class ServerWorldSimulation {
   private idCounter = 1;
   private revision = 1;
   private connectedObservers = 0;
-  private survivors: SurvivorState[] = [createInitialSurvivor(1)];
+  private survivors: SurvivorState[] = [];
   private wildlife: WildlifeEntity[] = [];
   private leaderId: string | null = null;
   private electionTimer = 75; // First valley vote occurs ~75s after start, then daily
@@ -199,8 +200,8 @@ export class ServerWorldSimulation {
     setActiveMapProfile(null);
   }
 
-  private get primarySurvivor(): SurvivorState {
-    return this.survivors[0];
+  private get primarySurvivor(): SurvivorState | null {
+    return this.survivors[0] ?? null;
   }
 
   public start() {
@@ -243,8 +244,8 @@ export class ServerWorldSimulation {
       locationName: this.locationName,
       weather: this.weather,
       temperatureC: this.computeCurrentTemperatureC(),
-      survivorName: primary.name,
-      survivorAlive: primary.alive,
+      survivorName: primary?.name ?? null,
+      survivorAlive: primary?.alive ?? false,
       survivorCount: this.survivors.filter((s) => s.alive).length,
       wildlifeCount: this.wildlife.filter((w) => w.alive).length,
       leaderName: leader?.name ?? null,
@@ -541,13 +542,36 @@ export class ServerWorldSimulation {
           .replace(/[^\p{L}\p{N} '-]/gu, '')
           .trim()
           .slice(0, 22) || fallbackDraft[i].name;
+      const cleanNickname =
+        typeof m?.nickname === 'string'
+          ? m.nickname
+              .replace(/[^\p{L}\p{N} '-]/gu, '')
+              .trim()
+              .slice(0, 18)
+          : fallbackDraft[i].nickname;
+      const cleanChildhood =
+        typeof m?.childhood === 'string'
+          ? m.childhood.trim().slice(0, 36)
+          : fallbackDraft[i].childhood;
+      const cleanAdulthood =
+        typeof m?.adulthood === 'string'
+          ? m.adulthood.trim().slice(0, 36)
+          : fallbackDraft[i].adulthood;
       const traits = Array.isArray(m?.traits)
         ? (m.traits.filter((t) => validTraitSet.has(t as TraitId)).slice(0, 2) as TraitId[])
         : fallbackDraft[i].traits;
       const color =
-        m?.tunicColor && /^#[0-9a-fA-F]{6}$/.test(m.tunicColor)
-          ? m.tunicColor
-          : RESIDENT_TUNIC_PALETTE[i % RESIDENT_TUNIC_PALETTE.length];
+        m?.appearance?.tunicColor && /^#[0-9a-fA-F]{6}$/.test(m.appearance.tunicColor)
+          ? m.appearance.tunicColor
+          : m?.tunicColor && /^#[0-9a-fA-F]{6}$/.test(m.tunicColor)
+            ? m.tunicColor
+            : RESIDENT_TUNIC_PALETTE[i % RESIDENT_TUNIC_PALETTE.length];
+      const appearance = sanitizeAppearance(m?.appearance ?? fallbackDraft[i].appearance, color);
+      const startAge =
+        typeof m?.age === 'number' && Number.isFinite(m.age)
+          ? Math.max(18, Math.min(75, Math.round(m.age)))
+          : fallbackDraft[i].age ?? 28;
+      const startingSkills = m?.startingSkills ?? fallbackDraft[i].startingSkills;
 
       const angle = (i / Math.max(1, needed)) * Math.PI * 2;
       const ox = spot.x + Math.cos(angle) * 2.4;
@@ -557,9 +581,15 @@ export class ServerWorldSimulation {
       const resident = createInitialSurvivor(prevGen + 1, {
         id: this.nextId('resident'),
         name: cleanName,
+        nickname: cleanNickname || undefined,
+        startAge,
+        childhood: cleanChildhood,
+        adulthood: cleanAdulthood,
         x: Math.round(safe.x * 100) / 100,
         z: Math.round(safe.z * 100) / 100,
-        tunicColor: color,
+        tunicColor: appearance.tunicColor,
+        appearance,
+        startingSkills,
         householdId: `hh_${params.uid}`,
         ownerUid: params.uid,
         ownerName: params.displayName.slice(0, 40),
@@ -567,7 +597,7 @@ export class ServerWorldSimulation {
       });
       resident.homeX = spot.x;
       resident.homeZ = spot.z;
-      resident.thought = `Just dropped into ${cleanZoneLabel} with my group—time to build a fire and survive!`;
+      resident.thought = `Just dropped into ${cleanZoneLabel} with my tribe—time to build a fire and survive!`;
       resident.speechText = i === 0 ? `Alright everyone, let's get a fire going!` : null;
       resident.speechTimer = i === 0 ? 14 : 0;
       this.survivors.push(resident);
@@ -575,12 +605,35 @@ export class ServerWorldSimulation {
     }
 
     this.addChronicle(
-      `${params.displayName} dropped a ${spawned.length}-settler squad (${spawned.map((s) => s.name).join(', ')}) into "${zone.label}"!`,
+      `${params.displayName} founded "${zone.label}" with ${spawned.length} settlers (${spawned.map((s) => s.name).join(', ')})!`,
       'milestone'
     );
     this.onFxBroadcast({ type: 'social', kind: 'vote', x: spot.x, z: spot.z });
     this.commitAction();
     return { ok: true, survivors: spawned, zone };
+  }
+
+  public disbandPlayerTribe(uid: string): { ok: boolean; error?: string } {
+    const owned = this.survivors.filter((s) => s.ownerUid === uid);
+    const zone = this.homeZones.find((z) => z.ownerUid === uid);
+    if (owned.length === 0 && !zone) {
+      return { ok: false, error: 'You do not have a tribe in Hearthvale Valley yet.' };
+    }
+    const hhId = `hh_${uid}`;
+    const ownedIds = new Set(owned.map((s) => s.id));
+    this.survivors = this.survivors.filter((s) => s.ownerUid !== uid);
+    this.homeZones = this.homeZones.filter((z) => z.ownerUid !== uid);
+    this.structures = this.structures.filter((st) => st.householdId !== hhId);
+    if (this.leaderId && ownedIds.has(this.leaderId)) {
+      this.leaderId = null;
+      this.electionTimer = 45;
+    }
+    this.addChronicle(
+      `Tribe "${zone?.label || 'Wanderers'}" packed up and left Hearthvale Valley, reopening their clearing.`,
+      'neutral'
+    );
+    this.commitAction();
+    return { ok: true };
   }
 
   public renamePlayerSurvivor(params: {
@@ -918,7 +971,7 @@ export class ServerWorldSimulation {
     }
 
     const primary = this.primarySurvivor;
-    if (primary.alive) return;
+    if (!primary || primary.alive) return;
     const nextGen = primary.generation + 1;
     const reborn = createInitialSurvivor(nextGen, {
       id: `survivor_${nextGen}`,
@@ -1596,21 +1649,8 @@ export class ServerWorldSimulation {
       this.saveToDisk();
     }
 
-    // 6. Gentle 24/7 valley continuity: if all residents perished, new travelers arrive after 15 sim-minutes
-    if (this.survivors.some((s) => s.alive)) {
-      this.emptyValleyTimer = 0;
-    } else {
-      this.emptyValleyTimer += simDt;
-      if (this.emptyValleyTimer >= 900) {
-        this.welcomeNewGeneration(
-          'Hearing tales of Hearthvale’s standing shelters, a new band of travelers arrived to rekindle the valley.'
-        );
-        if (!isOfflineCatchup) {
-          this.onFxBroadcast({ type: 'sound', kind: 'bless' });
-          this.saveToDisk();
-        }
-      }
-    }
+    // Pristine player-driven valley: never auto-spawn uninvited NPCs when 0 settlers exist
+    this.emptyValleyTimer = 0;
   }
 
   // =========================================================================
@@ -1880,14 +1920,16 @@ export class ServerWorldSimulation {
     this.structures = [];
     this.chronicle = [];
     this.homeZones = [];
+    this.survivors = [];
+    this.leaderId = null;
+    this.electionTimer = 75;
 
-    this.seedInitialFiveFounders();
     this.seedInitialWildlife();
     this.populateValleyResources({ pine: 58, oak: 32, berries: 34, rock: 34 });
     this.relocateEntitiesOutOfWater();
 
     this.addChronicle(
-      'Five founders (Alden, Mira, Rowan, Maren & Orin) awoke in Hearthvale Valley—10 open clearings await new tribes in real time.',
+      'Hearthvale Valley stands pristine—pick one of the 10 open clearings and customize your 5 settlers to found the first tribe!',
       'milestone'
     );
   }
@@ -1895,7 +1937,7 @@ export class ServerWorldSimulation {
   public saveToDisk() {
     try {
       const payload: PersistedServerWorld = {
-        version: 6,
+        version: 7,
         savedAtMs: Date.now(),
         startedAtMs: this.startedAtMs,
         day: this.day,
@@ -1940,16 +1982,23 @@ export class ServerWorldSimulation {
       if (!fs.existsSync(this.saveFilePath)) return false;
       const raw = fs.readFileSync(this.saveFilePath, 'utf8');
       const saved = JSON.parse(raw) as PersistedServerWorld;
-      if (
-        !saved ||
-        (saved.version !== 3 &&
-          saved.version !== 4 &&
-          saved.version !== 5 &&
-          saved.version !== 6)
-      ) {
+      if (!saved || typeof saved.version !== 'number') {
         return false;
       }
-      if (!saved.survivor && (!Array.isArray(saved.survivors) || saved.survivors.length === 0)) {
+
+      // v7 Pristine Player-Driven Valley wipe: back up legacy saves (< 7) and boot a clean 0-NPC valley
+      if (saved.version < 7) {
+        try {
+          const backupPath = this.saveFilePath.replace(/\.json$/i, `.v${saved.version}-backup.json`);
+          if (!fs.existsSync(backupPath)) {
+            fs.copyFileSync(this.saveFilePath, backupPath);
+          }
+        } catch {
+          // ignore backup error
+        }
+        return false;
+      }
+      if (saved.version !== 7) {
         return false;
       }
 
@@ -1995,80 +2044,9 @@ export class ServerWorldSimulation {
         this.seedInitialWildlife();
       }
 
-      // Seamless v3/v4/v5 -> v6 migration into the expanded shared Hearthvale Valley
-      let migratedFromOld = saved.version < 6;
-      if (Array.isArray(saved.survivors) && saved.survivors.length > 0) {
-        this.survivors = saved.survivors.map((s, idx) => normalizeSurvivorState(s, idx));
-      } else if (saved.survivor) {
-        migratedFromOld = true;
-        const alden = normalizeSurvivorState(saved.survivor, 0);
-        alden.householdId = alden.householdId || 'hh_founders';
-        for (const st of this.structures) {
-          if (!st.householdId) st.householdId = alden.householdId;
-        }
-        this.survivors = [alden];
-      }
-
-      // If upgrading an earlier save into v6 expanded valley, top up resources, wildlife & clearings!
-      if (saved.version < 6) {
-        this.relocateEntitiesOutOfWater();
-        this.populateValleyResources({ pine: 58, oak: 32, berries: 34, rock: 34 });
-        while (this.wildlife.filter((w) => w.alive && w.kind === 'deer').length < 8) {
-          if (!this.spawnWildlife('deer')) break;
-        }
-        while (this.wildlife.filter((w) => w.alive && w.kind === 'rabbit').length < 10) {
-          if (!this.spawnWildlife('rabbit')) break;
-        }
-        while (this.wildlife.filter((w) => w.alive && w.kind === 'wolf').length < 4) {
-          if (!this.spawnWildlife('wolf')) break;
-        }
-        this.addChronicle(
-          'Hearthvale expanded into a vast shared survival valley with 10 natural clearings for incoming tribes!',
-          'milestone'
-        );
-      }
-
-      // If upgrading an earlier 1–3 resident save, welcome extra pioneers so the valley starts with at least 5!
-      const aliveCount = this.survivors.filter((s) => s.alive).length;
-      if (migratedFromOld && aliveCount > 0 && aliveCount < 5) {
-        const usedNames = new Set(this.survivors.map((s) => s.name));
-        const extraNames = SURVIVOR_NAMES.filter((n) => !usedNames.has(n)).slice(0, 5 - aliveCount);
-        const drafts = rollStarterSquadDraft(extraNames);
-        const hh = this.survivors[0]?.householdId || 'hh_founders';
-        const center = VALLEY_ZONES[0];
-        for (let i = 0; i < drafts.length; i++) {
-          const d = drafts[i];
-          const a = (i / Math.max(1, drafts.length)) * Math.PI * 2 + 0.6;
-          const rawX = center.x + Math.cos(a) * 4.5;
-          const rawZ = center.z + Math.sin(a) * 4.5;
-          const spot = isWalkable(rawX, rawZ)
-            ? { x: rawX, z: rawZ }
-            : findNearestWalkableSpot(rawX, rawZ, 14);
-          const newcomer = createInitialSurvivor(1, {
-            id: this.nextId('pioneer'),
-            name: d.name,
-            x: Math.round(spot.x * 100) / 100,
-            z: Math.round(spot.z * 100) / 100,
-            tunicColor: d.tunicColor,
-            householdId: hh,
-            traits: d.traits,
-          });
-          this.survivors.push(newcomer);
-        }
-        this.addChronicle(
-          `New settlers (${extraNames.join(', ')}) joined the valley alongside wildlife and crafting benches!`,
-          'milestone'
-        );
-      }
-
-      // If everyone had perished before restart, welcome a fresh 5-settler generation right away!
-      let autoRevivedOnBoot = false;
-      if (!this.survivors.some((s) => s.alive)) {
-        this.welcomeNewGeneration(
-          'A fresh band of 5 travelers arrived to rekindle Hearthvale’s hearths.'
-        );
-        autoRevivedOnBoot = true;
-      }
+      this.survivors = Array.isArray(saved.survivors)
+        ? saved.survivors.map((s, idx) => normalizeSurvivorState(s, idx))
+        : [];
 
       // Catch up elapsed real-world downtime across all alive residents
       const downtimeSec = Math.min(
@@ -2076,7 +2054,7 @@ export class ServerWorldSimulation {
         Math.max(0, (Date.now() - (saved.savedAtMs || Date.now())) / 1000)
       );
       const anyAlive = this.survivors.some((s) => s.alive);
-      if (downtimeSec >= 20 && anyAlive && this.speed > 0 && !autoRevivedOnBoot) {
+      if (downtimeSec >= 20 && anyAlive && this.speed > 0) {
         const prevBuilt = this.structures.filter(
           (st) => st.buildProgress >= 1 && st.kind !== 'gravestone'
         ).length;
@@ -2094,12 +2072,10 @@ export class ServerWorldSimulation {
           this.addChronicle(
             builtDelta > 0
               ? `After server downtime (${durLabel}), the valley endured and finished ${builtDelta} structure${builtDelta > 1 ? 's' : ''}.`
-              : `After server downtime (${durLabel}), Hearthvale's residents kept living in the valley.`,
+              : `After server downtime (${durLabel}), Hearthvale's tribes kept living in the valley.`,
             'milestone'
           );
         }
-        this.saveToDisk();
-      } else if (migratedFromOld || autoRevivedOnBoot) {
         this.saveToDisk();
       }
 

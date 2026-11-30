@@ -52,10 +52,15 @@ export default function App() {
               ? 'Settler name updated!'
               : result.action === 'renameZone'
                 ? `Tribe renamed to "${result.zone?.label || 'updated'}"!`
-                : result.action === 'spawnSurvivor'
-                  ? 'Your AI resident and protected tribe zone have arrived in the valley!'
-                  : 'Protected tribe zone updated!';
+                : result.action === 'disbandTribe'
+                  ? 'Your tribe disbanded—pick a new zone and customize 5 fresh settlers.'
+                  : result.action === 'spawnSurvivor'
+                    ? 'Your AI resident and protected tribe zone have arrived in the valley!'
+                    : 'Protected tribe zone updated!';
         setActionFeedback({ ok: true, text: msg });
+        if (result.action === 'spawnSquad') {
+          setShowPlayerModal(false);
+        }
 
         const fbUser = firebaseUserRef.current;
         if (fbUser) {
@@ -154,6 +159,9 @@ export default function App() {
         if (e.code === 'Enter' || e.code === 'Space') {
           e.preventDefault();
           engine.startGame();
+          if (hud.survivorsSummary.length === 0) {
+            setShowPlayerModal(true);
+          }
         }
         return;
       }
@@ -234,12 +242,13 @@ export default function App() {
   const handleSelectWeather = (mode: WeatherMode) => engineRef.current?.setWeatherMode(mode);
   const handleSetSpeed = (spd: number) => engineRef.current?.setSpeed(spd);
 
-  const handleSignIn = async () => {
+  const handleSignIn = async (): Promise<boolean> => {
     setAuthBusy(true);
     setAuthError(null);
     setActionFeedback(null);
     try {
       await signInWithGoogleAccount();
+      return true;
     } catch (err) {
       const message =
         err instanceof Error && err.message.includes('popup-closed')
@@ -248,6 +257,7 @@ export default function App() {
             ? 'This domain is not yet added under Firebase Authentication Authorized Domains.'
             : 'Google sign-in could not be completed. Please try again.';
       setAuthError(message);
+      return false;
     } finally {
       setAuthBusy(false);
     }
@@ -301,6 +311,14 @@ export default function App() {
     engineRef.current?.startPlacementMode('claim_zone', draft);
   };
 
+  const handleDisbandTribe = () => {
+    setActionFeedback(null);
+    const sent = engineRef.current?.requestDisbandTribe();
+    if (!sent) {
+      setActionFeedback({ ok: false, text: 'Waiting for server connection — try again in a moment.' });
+    }
+  };
+
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-[#111513]">
       {/* Isolated WebGL Viewport */}
@@ -344,10 +362,15 @@ export default function App() {
           authUser={authUser}
           authBusy={authBusy}
           authError={authError}
-          onStart={() => engineRef.current?.startGame()}
+          onStart={() => {
+            engineRef.current?.startGame();
+            if (hud.survivorsSummary.length === 0) {
+              setShowPlayerModal(true);
+            }
+          }}
           onSignInAndEnter={async () => {
-            await handleSignIn();
-            if (firebaseUserRef.current) {
+            const ok = await handleSignIn();
+            if (ok || firebaseUserRef.current) {
               engineRef.current?.startGame();
               setShowPlayerModal(true);
             }
@@ -411,6 +434,8 @@ export default function App() {
           onAutoSpawn={handleAutoSpawn}
           onRenameSurvivor={handleRenameSurvivor}
           onRenameZone={handleRenameZone}
+          onDisbandTribe={handleDisbandTribe}
+          onResetWorld={() => engineRef.current?.resetWorld()}
           onStartZoneClaim={handleStartZoneClaim}
           onFocusSurvivor={(id) => engineRef.current?.selectSurvivor(id, true)}
           onFocusZone={(zone) => engineRef.current?.focusCameraAt(zone.x, zone.z)}

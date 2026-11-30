@@ -1,6 +1,12 @@
 import * as THREE from 'three';
 import type { ProceduralTextureSet } from './textures';
-import type { ResourceKind, StructureKind, TraitId, WildlifeKind } from './types';
+import type {
+  ResourceKind,
+  SettlerAppearance,
+  StructureKind,
+  TraitId,
+  WildlifeKind,
+} from './types';
 
 export interface SharedMaterialLibrary {
   bark: THREE.MeshStandardMaterial;
@@ -1309,26 +1315,52 @@ function drawSpeechBubbleTexture(text: string): THREE.CanvasTexture {
 
 export function buildSurvivorRig(
   mats: SharedMaterialLibrary,
-  tunicColorHex?: string
+  appearanceOrColor?: string | Partial<SettlerAppearance>
 ): SurvivorRig {
   const root = new THREE.Group();
   addContactShadow(root, 0.62, mats.contactShadow);
 
-  const customTunicMat =
-    tunicColorHex && /^#[0-9a-fA-F]{6}$/.test(tunicColorHex)
-      ? new THREE.MeshStandardMaterial({
-          color: new THREE.Color(tunicColorHex),
-          roughness: 0.85,
-          metalness: 0.02,
-        })
-      : null;
-  const tunicMat = customTunicMat ?? mats.clothBlue;
+  const customMaterials: THREE.Material[] = [];
+  const makeStdMat = (hex: string, roughness: number, metalness = 0.02) => {
+    const m = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(hex),
+      roughness,
+      metalness,
+    });
+    customMaterials.push(m);
+    return m;
+  };
+
+  const tunicColorHex =
+    typeof appearanceOrColor === 'string'
+      ? appearanceOrColor
+      : appearanceOrColor?.tunicColor;
+  const skinColorHex =
+    typeof appearanceOrColor === 'object' ? appearanceOrColor?.skinColor : undefined;
+  const hairColorHex =
+    typeof appearanceOrColor === 'object' ? appearanceOrColor?.hairColor : undefined;
+  const hairStyle =
+    typeof appearanceOrColor === 'object' && appearanceOrColor?.hairStyle
+      ? appearanceOrColor.hairStyle
+      : 'short';
+  const hatStyle =
+    typeof appearanceOrColor === 'object' && appearanceOrColor?.hatStyle
+      ? appearanceOrColor.hatStyle
+      : 'explorer';
+
+  const validHex = (val?: string) => Boolean(val && /^#[0-9a-fA-F]{6}$/.test(val));
+
+  const tunicMat = validHex(tunicColorHex)
+    ? makeStdMat(tunicColorHex!, 0.85, 0.02)
+    : mats.clothBlue;
+  const skinMat = validHex(skinColorHex) ? makeStdMat(skinColorHex!, 0.78, 0.0) : mats.skin;
+  const hairMat = makeStdMat(validHex(hairColorHex) ? hairColorHex! : '#4a3222', 0.88, 0.02);
 
   // Subtle selection ground ring when focused/selected
   const haloGeo = new THREE.RingGeometry(0.62, 0.78, 24);
   haloGeo.rotateX(-Math.PI / 2);
   const haloMat = new THREE.MeshBasicMaterial({
-    color: tunicColorHex && /^#[0-9a-fA-F]{6}$/.test(tunicColorHex) ? tunicColorHex : '#e5b869',
+    color: validHex(tunicColorHex) ? tunicColorHex : '#e5b869',
     transparent: true,
     opacity: 0.82,
     side: THREE.DoubleSide,
@@ -1386,7 +1418,7 @@ export function buildSurvivorRig(
   bodyPivot.add(scarf);
 
   // Warm Crafted Fur Cloak mantle (toggled when crafted)
-  const furCloakMat = new THREE.MeshStandardMaterial({ color: '#7a5a42', roughness: 0.96 });
+  const furCloakMat = makeStdMat('#7a5a42', 0.96, 0.0);
   const furCloak = new THREE.Group();
   const cloakShawl = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.42, 0.38, 8), furCloakMat);
   cloakShawl.position.y = 1.08;
@@ -1419,14 +1451,14 @@ export function buildSurvivorRig(
   carryFood.visible = false;
   bodyPivot.add(carryFood);
 
-  // Head + traveler hat + eyes + optional blindfold & leader crown
+  // Head + customizable hair + customizable headgear + eyes + optional blindfold & leader crown
   const head = new THREE.Group();
   head.position.set(0, 1.44, 0);
-  const skull = new THREE.Mesh(new THREE.SphereGeometry(0.23, 10, 9), mats.skin);
+  const skull = new THREE.Mesh(new THREE.SphereGeometry(0.23, 10, 9), skinMat);
   head.add(skull);
 
   const eyeGeo = new THREE.SphereGeometry(0.032, 6, 6);
-  const eyeMat = new THREE.MeshStandardMaterial({ color: '#1b1d1c', roughness: 0.2 });
+  const eyeMat = makeStdMat('#1b1d1c', 0.2, 0.0);
   const eyeL = new THREE.Mesh(eyeGeo, eyeMat);
   eyeL.position.set(-0.08, 0.03, 0.2);
   const eyeR = new THREE.Mesh(eyeGeo, eyeMat);
@@ -1442,22 +1474,92 @@ export function buildSurvivorRig(
   blindfold.visible = false;
   head.add(blindfold);
 
-  // Brim hat
-  const hatBrim = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.38, 0.05, 10), mats.leather);
-  hatBrim.position.y = 0.17;
-  head.add(hatBrim);
-  const hatCrown = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.3, 8), tunicMat);
-  hatCrown.position.y = 0.33;
-  head.add(hatCrown);
+  // Customizable Hair Styles
+  if (hairStyle !== 'bald') {
+    const cap = new THREE.Mesh(
+      new THREE.SphereGeometry(0.242, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.58),
+      hairMat
+    );
+    cap.position.y = 0.015;
+    head.add(cap);
+
+    if (hairStyle === 'long') {
+      const backLocks = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.34, 0.16), hairMat);
+      backLocks.position.set(0, -0.08, -0.16);
+      head.add(backLocks);
+      const sideL = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.26, 0.14), hairMat);
+      sideL.position.set(-0.2, -0.05, -0.02);
+      const sideR = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.26, 0.14), hairMat);
+      sideR.position.set(0.2, -0.05, -0.02);
+      head.add(sideL, sideR);
+    } else if (hairStyle === 'bun') {
+      const bun = new THREE.Mesh(new THREE.SphereGeometry(0.115, 8, 7), hairMat);
+      bun.position.set(0, 0.22, -0.14);
+      head.add(bun);
+    } else if (hairStyle === 'mohawk') {
+      const crest = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.19, 0.38), hairMat);
+      crest.position.set(0, 0.24, -0.01);
+      head.add(crest);
+    } else if (hairStyle === 'wild') {
+      const tuftA = new THREE.Mesh(new THREE.DodecahedronGeometry(0.15, 0), hairMat);
+      tuftA.position.set(-0.14, 0.15, -0.06);
+      const tuftB = new THREE.Mesh(new THREE.DodecahedronGeometry(0.15, 0), hairMat);
+      tuftB.position.set(0.14, 0.16, -0.05);
+      const tuftC = new THREE.Mesh(new THREE.DodecahedronGeometry(0.14, 0), hairMat);
+      tuftC.position.set(0, 0.2, -0.1);
+      head.add(tuftA, tuftB, tuftC);
+    } else {
+      // 'short' fringe + neat back
+      const backShort = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.16, 0.14), hairMat);
+      backShort.position.set(0, 0.02, -0.15);
+      head.add(backShort);
+    }
+  }
+
+  // Customizable Headgear Styles
+  if (hatStyle === 'explorer') {
+    const hatBrim = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.38, 0.05, 10), mats.leather);
+    hatBrim.position.y = 0.17;
+    head.add(hatBrim);
+    const hatCrown = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.3, 8), tunicMat);
+    hatCrown.position.y = 0.33;
+    head.add(hatCrown);
+  } else if (hatStyle === 'beanie') {
+    const beanie = new THREE.Mesh(
+      new THREE.SphereGeometry(0.255, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.56),
+      tunicMat
+    );
+    beanie.position.y = 0.06;
+    const cuff = new THREE.Mesh(new THREE.TorusGeometry(0.242, 0.045, 6, 12), mats.clothCream);
+    cuff.rotation.x = Math.PI / 2;
+    cuff.position.y = 0.11;
+    const pom = new THREE.Mesh(new THREE.SphereGeometry(0.065, 7, 6), mats.clothCream);
+    pom.position.y = 0.32;
+    head.add(beanie, cuff, pom);
+  } else if (hatStyle === 'hood') {
+    const hoodDome = new THREE.Mesh(
+      new THREE.SphereGeometry(0.285, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.72),
+      tunicMat
+    );
+    hoodDome.position.set(0, 0.02, -0.04);
+    const hoodTip = new THREE.Mesh(new THREE.ConeGeometry(0.14, 0.24, 7), tunicMat);
+    hoodTip.rotation.x = -Math.PI * 0.45;
+    hoodTip.position.set(0, 0.1, -0.26);
+    head.add(hoodDome, hoodTip);
+  } else if (hatStyle === 'headband') {
+    const band = new THREE.Mesh(new THREE.CylinderGeometry(0.248, 0.248, 0.06, 12), tunicMat);
+    band.position.y = 0.11;
+    head.add(band);
+  }
 
   // Elected Valley Leader golden circlet crown
   const leaderCrown = new THREE.Group();
   const crownBand = new THREE.Mesh(new THREE.TorusGeometry(0.23, 0.032, 6, 12), mats.brass);
   crownBand.rotation.x = Math.PI / 2;
-  crownBand.position.y = 0.23;
+  crownBand.position.y = 0.24;
   leaderCrown.add(crownBand);
   const crownGem = new THREE.Mesh(new THREE.OctahedronGeometry(0.065, 0), mats.flameInner);
-  crownGem.position.set(0, 0.28, 0.23);
+  crownGem.position.set(0, 0.29, 0.23);
   leaderCrown.add(crownGem);
   leaderCrown.visible = false;
   head.add(leaderCrown);
@@ -1471,7 +1573,7 @@ export function buildSurvivorRig(
     const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.075, 0.42, 7), tunicMat);
     sleeve.position.y = -0.2;
     arm.add(sleeve);
-    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.075, 7, 6), mats.skin);
+    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.075, 7, 6), skinMat);
     hand.position.y = -0.44;
     arm.add(hand);
     return arm;
@@ -1652,9 +1754,9 @@ export function buildSurvivorRig(
       selectionHalo.visible = selected;
     },
     disposeCustom: () => {
-      customTunicMat?.dispose();
-      furCloakMat.dispose();
-      eyeMat.dispose();
+      for (const m of customMaterials) {
+        m.dispose();
+      }
       haloGeo.dispose();
       haloMat.dispose();
       speechTex?.dispose();

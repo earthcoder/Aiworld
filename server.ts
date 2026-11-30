@@ -584,7 +584,12 @@ async function createServer() {
             }
             const members = Array.isArray(msg.members) ? msg.members : [];
             const zoneLabel = typeof msg.zoneLabel === 'string' ? msg.zoneLabel : undefined;
-            const zoneColor = typeof msg.zoneColor === 'string' ? msg.zoneColor : undefined;
+            const zoneColor =
+              typeof msg.zoneColor === 'string'
+                ? msg.zoneColor
+                : typeof msg.tunicColor === 'string'
+                  ? msg.tunicColor
+                  : undefined;
             const x = typeof msg.x === 'number' && Number.isFinite(msg.x) ? msg.x : undefined;
             const z = typeof msg.z === 'number' && Number.isFinite(msg.z) ? msg.z : undefined;
             const result = worldSim.spawnPlayerSquad({
@@ -603,7 +608,31 @@ async function createServer() {
                 ok: result.ok,
                 error: result.error,
                 survivorId: result.survivors?.[0]?.id,
+                survivorIds: result.survivors?.map((s) => s.id),
                 zone: result.zone,
+              })
+            );
+            break;
+          }
+          case 'player:disbandTribe': {
+            if (!wsAuth) {
+              ws.send(
+                JSON.stringify({
+                  type: 'player:actionResult',
+                  action: 'disbandTribe',
+                  ok: false,
+                  error: 'Sign in with Google first to manage your tribe.',
+                })
+              );
+              break;
+            }
+            const result = worldSim.disbandPlayerTribe(wsAuth.uid);
+            ws.send(
+              JSON.stringify({
+                type: 'player:actionResult',
+                action: 'disbandTribe',
+                ok: result.ok,
+                error: result.error,
               })
             );
             break;

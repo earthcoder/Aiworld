@@ -6,8 +6,12 @@ import {
   TRAIT_CATALOG,
   type AIJobRole,
   type ChronicleEntry,
+  type HairStyle,
+  type HatStyle,
+  type SettlerAppearance,
   type SquadMemberDraft,
   type StructureKind,
+  type SurvivorSkills,
   type SurvivorState,
   type TraitId,
   type WeatherType,
@@ -44,6 +48,83 @@ export const RESIDENT_TUNIC_PALETTE = [
   '#2d7d78', // River Teal
   '#b57c3b', // Harvest Gold
   '#5a6b82', // Storm Indigo
+];
+
+export const SKIN_PALETTE = [
+  { hex: '#f4d3b8', label: 'Fair' },
+  { hex: '#e7bc96', label: 'Warm' },
+  { hex: '#d39d72', label: 'Olive' },
+  { hex: '#b67d54', label: 'Bronze' },
+  { hex: '#8b5a3c', label: 'Chestnut' },
+  { hex: '#5f3d28', label: 'Deep' },
+];
+
+export const HAIR_PALETTE = [
+  { hex: '#231f20', label: 'Raven' },
+  { hex: '#4a3222', label: 'Espresso' },
+  { hex: '#7a4b2a', label: 'Chestnut' },
+  { hex: '#b87a3d', label: 'Honey' },
+  { hex: '#a4432a', label: 'Copper' },
+  { hex: '#c8b487', label: 'Flax' },
+  { hex: '#b7bcc2', label: 'Silver' },
+];
+
+export const HAIR_STYLES: { id: HairStyle; label: string }[] = [
+  { id: 'short', label: 'Short' },
+  { id: 'long', label: 'Long' },
+  { id: 'bun', label: 'Top Bun' },
+  { id: 'wild', label: 'Wild' },
+  { id: 'mohawk', label: 'Crest' },
+  { id: 'bald', label: 'Shaved' },
+];
+
+export const HAT_STYLES: { id: HatStyle; label: string }[] = [
+  { id: 'none', label: 'Bare' },
+  { id: 'explorer', label: 'Brim Hat' },
+  { id: 'hood', label: 'Hood' },
+  { id: 'beanie', label: 'Beanie' },
+  { id: 'headband', label: 'Band' },
+];
+
+export const CHILDHOOD_BACKSTORIES = [
+  'Mountain shepherd',
+  'Orchard apprentice',
+  'Quarry runner',
+  'Riverboat urchin',
+  'Millwright child',
+  'Forest scout',
+  'Blacksmith helper',
+  'Valley storyteller',
+  'Timber camp kid',
+  'Herbalist pupil',
+];
+
+export const ADULTHOOD_BACKSTORIES = [
+  'Frontier carpenter',
+  'Highland trapper',
+  'Stonecutter',
+  'Traveling tinker',
+  'Homestead cook',
+  'Trail cartographer',
+  'Village mediator',
+  'Deep-shaft miner',
+  'Botanical forager',
+  'Hearth warden',
+];
+
+export const SETTLER_NICKNAMES = [
+  'Spark',
+  'Flint',
+  'Briar',
+  'Moss',
+  'Ash',
+  'Oak',
+  'Slick',
+  'Wren',
+  'Bramble',
+  'Crag',
+  'Ember',
+  'Pike',
 ];
 
 export const STAGE_NAMES = [
@@ -101,6 +182,95 @@ export function rollRandomTraits(forceChallenge = false): TraitId[] {
   return picked;
 }
 
+export function rollRandomAppearance(tunicColor?: string): SettlerAppearance {
+  const skin = SKIN_PALETTE[Math.floor(Math.random() * SKIN_PALETTE.length)].hex;
+  const hair = HAIR_PALETTE[Math.floor(Math.random() * HAIR_PALETTE.length)].hex;
+  const hairStyle = HAIR_STYLES[Math.floor(Math.random() * HAIR_STYLES.length)].id;
+  const hatRoll = Math.random();
+  const hatStyle: HatStyle =
+    hatRoll < 0.38
+      ? 'none'
+      : hatRoll < 0.62
+        ? 'explorer'
+        : hatRoll < 0.78
+          ? 'beanie'
+          : hatRoll < 0.9
+            ? 'hood'
+            : 'headband';
+  const tunic =
+    tunicColor && /^#[0-9a-fA-F]{6}$/.test(tunicColor)
+      ? tunicColor
+      : RESIDENT_TUNIC_PALETTE[Math.floor(Math.random() * RESIDENT_TUNIC_PALETTE.length)];
+  return { skinColor: skin, hairColor: hair, hairStyle, hatStyle, tunicColor: tunic };
+}
+
+export function sanitizeAppearance(
+  raw: Partial<SettlerAppearance> | undefined,
+  fallbackTunic: string
+): SettlerAppearance {
+  const validHex = (val: unknown, fb: string) =>
+    typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val) ? val : fb;
+  const validHair = new Set<HairStyle>(HAIR_STYLES.map((h) => h.id));
+  const validHat = new Set<HatStyle>(HAT_STYLES.map((h) => h.id));
+  return {
+    skinColor: validHex(raw?.skinColor, SKIN_PALETTE[1].hex),
+    hairColor: validHex(raw?.hairColor, HAIR_PALETTE[1].hex),
+    hairStyle: raw?.hairStyle && validHair.has(raw.hairStyle) ? raw.hairStyle : 'short',
+    hatStyle: raw?.hatStyle && validHat.has(raw.hatStyle) ? raw.hatStyle : 'explorer',
+    tunicColor: validHex(raw?.tunicColor, fallbackTunic),
+  };
+}
+
+export function rollStartingSkillsForTraits(traits: TraitId[]): SurvivorSkills {
+  const rand = (min: number, max: number) => Math.floor(min + Math.random() * (max - min + 1));
+  let foraging = rand(1, 5);
+  let woodcutting = rand(1, 5);
+  let masonry = rand(1, 5);
+  let architecture = rand(1, 5);
+
+  if (traits.includes('green_thumb')) foraging = Math.min(10, foraging + rand(3, 5));
+  if (traits.includes('sharp_eyed')) foraging = Math.min(10, foraging + rand(2, 4));
+  if (traits.includes('iron_miner')) masonry = Math.min(10, masonry + rand(4, 5));
+  if (traits.includes('master_builder')) {
+    architecture = Math.min(10, architecture + rand(4, 5));
+    woodcutting = Math.min(10, woodcutting + rand(2, 3));
+  }
+  if (traits.includes('hearth_keeper')) woodcutting = Math.min(10, woodcutting + rand(2, 4));
+  if (traits.includes('blind') || traits.includes('one_legged')) {
+    architecture = Math.min(10, architecture + rand(2, 4));
+  }
+  return { foraging, woodcutting, masonry, architecture };
+}
+
+/** Roll a complete RimWorld-style single settler draft (name, backstory, traits, look, skills). */
+export function rollSingleSettlerDraft(opts?: {
+  preferredName?: string;
+  forceChallenge?: boolean;
+  tunicColor?: string;
+}): SquadMemberDraft {
+  const name =
+    opts?.preferredName || SURVIVOR_NAMES[Math.floor(Math.random() * SURVIVOR_NAMES.length)];
+  const traits = rollRandomTraits(Boolean(opts?.forceChallenge));
+  const tunicColor =
+    opts?.tunicColor || RESIDENT_TUNIC_PALETTE[Math.floor(Math.random() * RESIDENT_TUNIC_PALETTE.length)];
+  const appearance = rollRandomAppearance(tunicColor);
+  const nickname =
+    Math.random() < 0.55
+      ? SETTLER_NICKNAMES[Math.floor(Math.random() * SETTLER_NICKNAMES.length)]
+      : '';
+  return {
+    name,
+    nickname,
+    age: Math.floor(20 + Math.random() * 41),
+    childhood: CHILDHOOD_BACKSTORIES[Math.floor(Math.random() * CHILDHOOD_BACKSTORIES.length)],
+    adulthood: ADULTHOOD_BACKSTORIES[Math.floor(Math.random() * ADULTHOOD_BACKSTORIES.length)],
+    traits,
+    tunicColor: appearance.tunicColor,
+    appearance,
+    startingSkills: rollStartingSkillsForTraits(traits),
+  };
+}
+
 /** Roll a fun, memorable 5-settler starter group (guarantees variety of skills, flaws & drama). */
 export function rollStarterSquadDraft(preferredNames?: string[]): SquadMemberDraft[] {
   const shuffledNames = [...SURVIVOR_NAMES].sort(() => Math.random() - 0.5);
@@ -111,11 +281,13 @@ export function rollStarterSquadDraft(preferredNames?: string[]): SquadMemberDra
   for (let i = 0; i < 5; i++) {
     const name = (preferredNames && preferredNames[i]) || shuffledNames[i % shuffledNames.length];
     const forceChallenge = i === challengeSlot || i === secondChallengeSlot;
-    squad.push({
-      name,
-      traits: rollRandomTraits(forceChallenge),
-      tunicColor: RESIDENT_TUNIC_PALETTE[i % RESIDENT_TUNIC_PALETTE.length],
-    });
+    squad.push(
+      rollSingleSettlerDraft({
+        preferredName: name,
+        forceChallenge,
+        tunicColor: RESIDENT_TUNIC_PALETTE[i % RESIDENT_TUNIC_PALETTE.length],
+      })
+    );
   }
   return squad;
 }
@@ -143,9 +315,15 @@ export function setSpeech(s: SurvivorState, text: string, durationSec = 14) {
 export interface CreateSurvivorOptions {
   id?: string;
   name?: string;
+  nickname?: string;
+  startAge?: number;
+  childhood?: string;
+  adulthood?: string;
   x?: number;
   z?: number;
   tunicColor?: string;
+  appearance?: Partial<SettlerAppearance>;
+  startingSkills?: Partial<SurvivorSkills>;
   householdId?: string;
   ownerUid?: string | null;
   ownerName?: string | null;
@@ -196,18 +374,28 @@ export function createInitialSurvivor(
   const x = opts.x ?? 0.8;
   const z = opts.z ?? 1.4;
   const tunicColor =
-    opts.tunicColor || RESIDENT_TUNIC_PALETTE[(generation - 1) % RESIDENT_TUNIC_PALETTE.length];
+    opts.appearance?.tunicColor && /^#[0-9a-fA-F]{6}$/.test(opts.appearance.tunicColor)
+      ? opts.appearance.tunicColor
+      : opts.tunicColor || RESIDENT_TUNIC_PALETTE[(generation - 1) % RESIDENT_TUNIC_PALETTE.length];
+  const appearance = sanitizeAppearance(opts.appearance, tunicColor);
   const householdId = opts.householdId || `hh_${id}`;
   const traits =
     Array.isArray(opts.traits) && opts.traits.length > 0
       ? opts.traits.filter((t) => Boolean(TRAIT_CATALOG[t])).slice(0, 3)
       : rollRandomTraits(false);
+  const clampSkill = (val: unknown, fb: number) =>
+    typeof val === 'number' && Number.isFinite(val) ? Math.max(1, Math.min(10, val)) : fb;
 
   return {
     id,
     name,
+    nickname: opts.nickname ? opts.nickname.slice(0, 18) : undefined,
+    startAge: typeof opts.startAge === 'number' ? Math.max(18, Math.min(75, Math.round(opts.startAge))) : 28,
+    childhood: opts.childhood ? opts.childhood.slice(0, 36) : undefined,
+    adulthood: opts.adulthood ? opts.adulthood.slice(0, 36) : undefined,
     generation,
-    tunicColor,
+    tunicColor: appearance.tunicColor,
+    appearance,
     householdId,
     homeX: x,
     homeZ: z,
@@ -259,10 +447,10 @@ export function createInitialSurvivor(
       hide: 0,
     },
     skills: {
-      foraging: 1,
-      woodcutting: 1,
-      masonry: 1,
-      architecture: 1,
+      foraging: clampSkill(opts.startingSkills?.foraging, 1),
+      woodcutting: clampSkill(opts.startingSkills?.woodcutting, 1),
+      masonry: clampSkill(opts.startingSkills?.masonry, 1),
+      architecture: clampSkill(opts.startingSkills?.architecture, 1),
     },
     ageDays: 0,
     structuresBuilt: 0,
@@ -299,11 +487,15 @@ export function normalizeSurvivorState(raw: Partial<SurvivorState>, fallbackIdx 
         : rollRandomTraits(fallbackIdx === 1),
   });
 
+  const fallbackTunic =
+    raw.tunicColor || RESIDENT_TUNIC_PALETTE[fallbackIdx % RESIDENT_TUNIC_PALETTE.length];
+  const appearance = sanitizeAppearance(raw.appearance, fallbackTunic);
+
   return {
     ...base,
     ...raw,
-    tunicColor:
-      raw.tunicColor || RESIDENT_TUNIC_PALETTE[fallbackIdx % RESIDENT_TUNIC_PALETTE.length],
+    tunicColor: appearance.tunicColor,
+    appearance,
     householdId: raw.householdId || base.householdId,
     homeX: typeof raw.homeX === 'number' ? raw.homeX : base.x,
     homeZ: typeof raw.homeZ === 'number' ? raw.homeZ : base.z,

@@ -216,18 +216,43 @@ export class SettlerBrainService {
         : '- Just arrived in Hearthvale Valley and taking stock of everything.';
 
     const clothingStatus = settler.isStreaking
-      ? 'STREAKING NAKED right now (tossed your clothes aside!)'
+      ? 'STREAKING NAKED right now (tossed your clothes aside — consider using "dress" soon if chilly or done!)'
       : 'Dressed normally';
 
-    const prompt = `You ARE the living, unpredictable mind of a survival settler in Hearthvale Valley. You have TOTAL FREE WILL — you are NOT forced to be polite, sensible, or productive all the time! Follow your personality, grudges, moods, and wild whims, and NEVER blindly copy what everyone else in camp is doing.
+    const isBlind = (settler.traits ?? []).includes('blind');
+    const isOneLegged = (settler.traits ?? []).includes('one_legged');
+    const isFrail = (settler.traits ?? []).includes('frail');
+    const anyoneElseStreaking = peers.some((p) => p.isStreaking);
+
+    const physicalNotes: string[] = [];
+    if (isBlind) {
+      physicalNotes.push(
+        'YOU ARE BLIND: You CANNOT chop down trees, hunt wildlife, or build outdoor houses. Lean into workbench crafting by touch, tending the hearth, talking, advising, dancing, foraging nearby, or roaming by sound.'
+      );
+    }
+    if (isOneLegged) {
+      physicalNotes.push(
+        'YOU HAVE ONE LEG: Long sprints and heavy logging/quarrying exhaust you. You prefer camp craft, gardening, hearth-tending, socializing, romance, or thoughtful local projects.'
+      );
+    }
+    if (isFrail) {
+      physicalNotes.push(
+        'YOU ARE FRAIL: Avoid heavy mining or brawling wolves; favor foraging, crafting, socializing, warm hearths, or gentle roaming.'
+      );
+    }
+
+    const prompt = `You ARE the living, autonomous mind of a settler in Hearthvale Valley.
+THERE IS ONLY ONE RULE HERE: LIVE.
+You are NOT a chore-bot following a rigid building checklist, and you NEVER imitate what everyone else is doing. Live according to YOUR actual stats, skills, physical abilities, personality, grudges, curiosity, friendships, romance, and desire to roam or grow a family.
 
 IDENTITY:
 - Who you are: ${describePersonaHeader(settler)}
 - Traits: ${describeTraits(settler)}
-- Current personality sketch: ${settler.personalitySummary}
+${physicalNotes.length > 0 ? `- Physical reality: ${physicalNotes.join(' ')}\n` : ''}- Current personality sketch: ${settler.personalitySummary}
 - Current personal goal: ${settler.personalGoal}
+- Partner: ${settler.partnerName ? `${settler.partnerName} (romantic partner — you care about building a life & family together)` : 'Single (open to friendship, rivalry, or romance)'}
 - Clothing state: ${clothingStatus}
-- Skills: Foraging ${Math.floor(settler.skills.foraging)}, Woodcutting ${Math.floor(settler.skills.woodcutting)}, Mining ${Math.floor(settler.skills.masonry)}, Building ${Math.floor(settler.skills.architecture)}
+- Skills (1-10): Foraging ${Math.floor(settler.skills.foraging)}, Woodcutting ${Math.floor(settler.skills.woodcutting)}, Mining ${Math.floor(settler.skills.masonry)}, Building ${Math.floor(settler.skills.architecture)}
 - Gear: ${settler.toolTier >= 2 ? 'Iron Tools' : settler.toolTier === 1 ? 'Stone Tools' : 'Bare hands'}${settler.hasSpear ? ', Spear' : ''}${settler.hasFurCloak ? ', Fur Cloak' : ''}${settler.hasMobilityAid ? ', Mobility Aid' : ''}
 - Vitals (0-100): Health ${Math.round(settler.needs.health)}, Food ${Math.round(settler.needs.hunger)}, Warmth ${Math.round(settler.needs.warmth)}, Energy ${Math.round(settler.needs.energy)}, Mood ${Math.round(settler.needs.mood)}, Social ${Math.round(settler.needs.social)}
 - Inventory: ${settler.inventory.wood} wood, ${settler.inventory.stone} stone, ${settler.inventory.ore} ore, ${settler.inventory.food} food, ${settler.inventory.hide} hide
@@ -236,30 +261,30 @@ WORLD NOW:
 - Day ${world.day}, ${world.timeStr} (${world.dayPhaseLabel}), ${world.weather}, ${world.temperatureC}°C
 - Tribe camp (${world.tribeLabel || 'Your Camp'}) structures: ${builtSummary}
 
-OTHER SETTLERS RIGHT NOW (react to what they are doing, and pick your OWN distinct path!):
+OTHER SETTLERS RIGHT NOW (react to them as an individual, NEVER copycat!):
 ${peerLines}
 
 YOUR RECENT MEMORIES:
 ${recentMemories}
 
-Choose your NEXT focus from:
-- forage: pick wild berries or harvest garden crops
-- chop: fell pine/oak timber for campfires & buildings
-- mine: quarry stone boulders or dig underground in the Mine Pit for stone & iron ore
-- build: stake out or construct camp structures (campfire, lean-to, workbench, minepit, cabin, garden)
-- craft: craft stone/iron tools, spears, fur cloaks, or mobility aids at a workbench
-- hunt: track deer/rabbits for meat & hides (avoid if blind or frail)
-- socialize: walk over to chat, gossip, flirt, or trade with a specific settler (set targetPersonName!)
-- heckle: walk right up to someone you find annoying or rivalrous and be genuinely rude, snarky, petty, or roast them to their face (set targetPersonName! Keep it funny & spicy, no slurs)
-- dance: spontaneously burst into goofy dancing right where you are to blow off steam, celebrate, or show off!
-- streak: impulsively strip off your clothes and run around camp wild and naked just because you feel like it! (Great when bored, rebellious, ecstatic, or unhinged — though chilly in winter!)
-- dress: put your clothes back on if you are currently streaking naked and getting cold or bored of it
-- slack_off: refuse chores, lean back, daydream, and do nothing while everyone else works
-- explore: scout the valley clearings and rivers to see what is out there
+Choose your NEXT focus based on YOUR skills, stats, mood, and free will:
+- explore: free-roam the valley, wander meadows & ridges, enjoy life on your own terms
+- socialize: seek out a specific settler to chat, bond, flirt, grow a family, or trade (set targetPersonName!)
+- forage: pick wild berries or tend/harvest garden crops (great for green thumbs & caretakers)
+- craft: carve tools, spears, cloaks, or mobility aids at a workbench (ideal for skilled hands, blind or one-legged artisans)
+- build: stake out or build a structure YOU personally feel like building (ONLY if you have building skill/interest or genuinely need shelter — NEVER if blind!)
+- chop: fell timber for campfires & carpentry (NEVER if blind!)
+- mine: quarry stone or dig deep in a Mine Pit for ore (great for miners/high masonry; avoid if blind or frail)
+- hunt: track deer/rabbits for meat & hides (great for hunters/sharp-eyed; NEVER if blind or frail)
+- stoke_fire: refuel or tend the campfire hearth
 - rest: warm up, sleep, or take a breather
-- stoke_fire: refuel or relight the camp hearth
+- slack_off: refuse chores, lean back, daydream, and enjoy doing nothing
+- dance: spontaneously dance to celebrate, cheer up camp, or blow off steam
+- heckle: march up to someone who annoys you and be genuinely snarky, rude, or petty to their face (set targetPersonName! Funny & spicy, no slurs)
+- streak: VERY RARE eccentric impulse to strip naked and dash around wild — ONLY choose this in warm weather when feeling genuinely rebellious/ecstatic AND ${anyoneElseStreaking ? 'DO NOT choose streak right now because someone else is ALREADY streaking (never copycat!)' : 'only rarely (<5% of thoughts)'}
+- dress: put your clothes back on if you are currently streaking naked (strongly prefer this if you have been naked for a while or it feels chilly)
 
-Respond ONLY with JSON matching the schema. Make your thought and optional speech vivid, funny, unfiltered, and unmistakably true to your personality and memories.`;
+Respond ONLY with JSON matching the schema. Make your thought and optional speech vivid, human, funny, and unmistakably driven by YOUR stats, traits, and memories.`;
 
     try {
       const response = await this.ai.models.generateContent({

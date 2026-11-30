@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -34,6 +35,62 @@ function getMapsApiKey(): string {
     process.env.VITE_GOOGLE_MAPS_API_KEY ||
     ''
   ).trim();
+}
+
+function getAllowedAdminEmails(): Set<string> {
+  const raw = (process.env.ADMIN_EMAIL || 'earthcoder@gmail.com').trim();
+  const list = raw
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  return new Set(list.length > 0 ? list : ['earthcoder@gmail.com']);
+}
+
+function isAdminEmail(email: string | null | undefined): boolean {
+  if (!email) return false;
+  return getAllowedAdminEmails().has(email.trim().toLowerCase());
+}
+
+function isValidAdminSecret(candidate: string | undefined): boolean {
+  const configured = (process.env.ADMIN_SECRET || '').trim();
+  if (!configured || configured.length < 12 || !candidate) return false;
+  const a = Buffer.from(candidate.trim(), 'utf8');
+  const b = Buffer.from(configured, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+async function authorizeAdminRequest(
+  req: express.Request
+): Promise<{ ok: true; actor: string } | { ok: false; status: number; error: string }> {
+  const headerSecret =
+    typeof req.headers['x-admin-secret'] === 'string' ? req.headers['x-admin-secret'] : undefined;
+  const authHeader =
+    typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+  const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+
+  if (isValidAdminSecret(headerSecret) || isValidAdminSecret(bearerToken)) {
+    return { ok: true, actor: 'admin-secret' };
+  }
+
+  if (bearerToken) {
+    const verified = await verifyFirebaseIdToken(bearerToken);
+    if (!verified) {
+      return { ok: false, status: 401, error: 'Invalid or expired admin credentials.' };
+    }
+    if (isAdminEmail(verified.email)) {
+      return { ok: true, actor: verified.email || verified.uid };
+    }
+    return { ok: false, status: 403, error: 'Admin privileges required.' };
+  }
+
+  return {
+    ok: false,
+    status: 401,
+    error: 'Admin authentication required (provide admin Firebase Bearer token or X-Admin-Secret).',
+  };
 }
 
 function mapConditionToWeather(
@@ -748,6 +805,17 @@ async function createServer() {
             break;
           }
           case 'world:reset': {
+            if (!wsAuth || !isAdminEmail(wsAuth.email)) {
+              ws.send(
+                JSON.stringify({
+                  type: 'player:actionResult',
+                  action: 'resetWorld',
+                  ok: false,
+                  error: 'World reset is restricted to the server admin route.',
+                })
+              );
+              break;
+            }
             worldSim.resetWorld();
             break;
           }
@@ -808,6 +876,33 @@ async function createServer() {
   // Health check endpoint for VPS monitoring & uptime checks
   app.get('/api/world/health', (_req, res) => {
     res.json(worldSim.getHealthSummary());
+  });
+
+  // Admin-only status & world reset endpoints (never exposed publicly in the UI)
+  app.get('/api/admin/status', async (req, res) => {
+    const auth = await authorizeAdminRequest(req);
+    if (!auth.ok) {
+      return res.status(auth.status).json({ ok: false, error: auth.error });
+    }
+    return res.json({
+      ok: true,
+      actor: auth.actor,
+      world: worldSim.getHealthSummary(),
+    });
+  });
+
+  app.post('/api/admin/reset', async (req, res) => {
+    const auth = await authorizeAdminRequest(req);
+    if (!auth.ok) {
+      return res.status(auth.status).json({ ok: false, error: auth.error });
+    }
+    worldSim.resetWorld();
+    console.log(`[admin] World reset executed by ${auth.actor}`);
+    return res.json({
+      ok: true,
+      message: 'Hearthvale Valley has been reset to a fresh wilderness.',
+      actor: auth.actor,
+    });
   });
 
   // REST snapshot fallback

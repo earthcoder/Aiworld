@@ -21,8 +21,12 @@ export default function App() {
 
   const [hud, setHud] = useState<HudSnapshot | null>(null);
   const [dockHidden, setDockHidden] = useState(false);
-  const [showClimate, setShowClimate] = useState(true);
-  const [showMinimap, setShowMinimap] = useState(true);
+  const [showClimate, setShowClimate] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
+  const [showMinimap, setShowMinimap] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
   const [showPlayerModal, setShowPlayerModal] = useState(false);
   const [webglLost, setWebglLost] = useState(false);
 
@@ -404,7 +408,6 @@ export default function App() {
           onToggleMute={() => engineRef.current?.toggleMute()}
           onResume={() => engineRef.current?.setPaused(false)}
           onReincarnate={() => engineRef.current?.reincarnateSurvivor()}
-          onResetWorld={() => engineRef.current?.resetWorld()}
           onCloseInspect={() => engineRef.current?.clearInspect()}
           onRequestThought={(id) => engineRef.current?.requestSettlerThought(id)}
           onRefreshLocation={() =>
@@ -436,7 +439,6 @@ export default function App() {
           onRenameSurvivor={handleRenameSurvivor}
           onRenameZone={handleRenameZone}
           onDisbandTribe={handleDisbandTribe}
-          onResetWorld={() => engineRef.current?.resetWorld()}
           onStartZoneClaim={handleStartZoneClaim}
           onFocusSurvivor={(id) => engineRef.current?.selectSurvivor(id, true)}
           onFocusZone={(zone) => engineRef.current?.focusCameraAt(zone.x, zone.z)}

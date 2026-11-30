@@ -34,8 +34,8 @@ export const RealMapMinimap: React.FC<RealMapMinimapProps> = ({
   const lakePts = useMemo(() => toSvgPoints(getLakePolygon(28)), []);
 
   return (
-    <div className="pointer-events-auto fixed top-4 right-4 z-20 w-[236px] rounded-xl bg-[#131715]/92 border border-[#f3f1ea]/14 p-3 text-[#f3f1ea]">
-      <div className="flex items-center justify-between gap-2 mb-2">
+    <div className="pointer-events-auto fixed top-16 right-2 sm:top-4 sm:right-4 z-20 w-[184px] sm:w-[236px] rounded-xl bg-[#131715]/92 border border-[#f3f1ea]/14 p-2.5 sm:p-3 text-[#f3f1ea]">
+      <div className="flex items-center justify-between gap-2 mb-1.5 sm:mb-2">
         <div className="flex items-center gap-1.5 min-w-0">
           <Compass className="w-3.5 h-3.5 text-[#e5b869] shrink-0" />
           <span className="text-xs font-semibold text-[#f5f2ea] truncate">
@@ -46,7 +46,7 @@ export const RealMapMinimap: React.FC<RealMapMinimapProps> = ({
           type="button"
           onClick={onClose}
           aria-label="Close valley map"
-          className="p-0.5 rounded-md text-[#a9a69a] hover:text-white hover:bg-white/10 cursor-pointer"
+          className="min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 flex items-center justify-center p-1 sm:p-0.5 rounded-md text-[#a9a69a] hover:text-white hover:bg-white/10 cursor-pointer"
         >
           <X className="w-3.5 h-3.5" />
         </button>

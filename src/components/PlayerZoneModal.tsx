@@ -12,7 +12,6 @@ import {
   Map as MapIcon,
   MapPin,
   Pencil,
-  RotateCcw,
   Shield,
   Shuffle,
   Trash2,
@@ -59,7 +58,6 @@ interface PlayerZoneModalProps {
   onRenameSurvivor: (survivorId: string, newName: string) => void;
   onRenameZone: (label: string, color?: string) => void;
   onDisbandTribe: () => void;
-  onResetWorld: () => void;
   onStartZoneClaim: (draft: PlacementDraft) => void;
   onFocusSurvivor: (id: string) => void;
   onFocusZone: (zone: HomeZone) => void;
@@ -88,8 +86,9 @@ function zoneRatings(preset: ValleyZonePreset): {
 
 function recommendDraftRole(traits: TraitId[]): string {
   if (traits.includes('charismatic')) return 'Candidate for Elected Leader';
-  if (traits.includes('blind') || traits.includes('one_legged')) {
-    return traits.includes('hearth_keeper') ? 'Hearth Caretaker' : 'Bench Crafter & Builder';
+  if (traits.includes('blind')) return 'Bench Crafter & Caretaker';
+  if (traits.includes('one_legged')) {
+    return traits.includes('master_builder') ? 'Camp Builder & Crafter' : 'Hearth Caretaker';
   }
   if (traits.includes('sharp_eyed')) return 'Hunter & Scout';
   if (traits.includes('iron_miner')) return 'Miner & Quarry Digger';
@@ -101,12 +100,13 @@ function recommendDraftRole(traits: TraitId[]): string {
 
 function computeDraftSkills(member: SquadMemberDraft) {
   const traits = member.traits;
+  const isBlind = traits.includes('blind');
   const base = member.startingSkills ?? { foraging: 3, woodcutting: 3, masonry: 3, architecture: 3 };
   const foraging = Math.min(10, Math.max(1, Math.round(base.foraging ?? 3)));
-  const woodcutting = Math.min(10, Math.max(1, Math.round(base.woodcutting ?? 3)));
-  const mining = Math.min(10, Math.max(1, Math.round(base.masonry ?? 3)));
-  const building = Math.min(10, Math.max(1, Math.round(base.architecture ?? 3)));
-  const incapableHunt = traits.includes('blind') || traits.includes('one_legged');
+  const woodcutting = isBlind ? 0 : Math.min(10, Math.max(1, Math.round(base.woodcutting ?? 3)));
+  const mining = isBlind ? 0 : Math.min(10, Math.max(1, Math.round(base.masonry ?? 3)));
+  const building = isBlind ? 0 : Math.min(10, Math.max(1, Math.round(base.architecture ?? 3)));
+  const incapableHunt = isBlind || traits.includes('one_legged');
   const hunting = incapableHunt
     ? 0
     : Math.min(10, traits.includes('sharp_eyed') ? 9 : traits.includes('hot_headed') ? 6 : 3);
@@ -125,20 +125,20 @@ function computeDraftSkills(member: SquadMemberDraft) {
     {
       label: 'Building',
       val: building,
-      passion: traits.includes('master_builder') ? 2 : building >= 6 ? 1 : 0,
-      disabled: false,
+      passion: !isBlind && traits.includes('master_builder') ? 2 : building >= 6 ? 1 : 0,
+      disabled: isBlind,
     },
     {
       label: 'Mining',
       val: mining,
-      passion: traits.includes('iron_miner') ? 2 : mining >= 6 ? 1 : 0,
-      disabled: false,
+      passion: !isBlind && traits.includes('iron_miner') ? 2 : mining >= 6 ? 1 : 0,
+      disabled: isBlind,
     },
     {
       label: 'Woodcutting',
       val: woodcutting,
-      passion: traits.includes('hearth_keeper') ? 2 : woodcutting >= 6 ? 1 : 0,
-      disabled: false,
+      passion: !isBlind && traits.includes('hearth_keeper') ? 2 : woodcutting >= 6 ? 1 : 0,
+      disabled: isBlind,
     },
     {
       label: 'Plants & Forage',
@@ -546,7 +546,6 @@ export const PlayerZoneModal: React.FC<PlayerZoneModalProps> = ({
   onRenameSurvivor,
   onRenameZone,
   onDisbandTribe,
-  onResetWorld,
   onStartZoneClaim,
   onFocusSurvivor,
   onFocusZone,
@@ -570,7 +569,6 @@ export const PlayerZoneModal: React.FC<PlayerZoneModalProps> = ({
   );
   const [pendingEmbarkAfterSignIn, setPendingEmbarkAfterSignIn] = useState(false);
   const [confirmDisband, setConfirmDisband] = useState(false);
-  const [confirmResetValley, setConfirmResetValley] = useState(false);
 
   const isPresetClaimed = (preset: ValleyZonePreset) =>
     homeZones.some(
@@ -1574,7 +1572,7 @@ export const PlayerZoneModal: React.FC<PlayerZoneModalProps> = ({
           </div>
         )}
 
-        {/* Active Tribes Directory + Optional World Wipe */}
+        {/* Active Tribes Directory */}
         <div className="mt-4 pt-3 border-t border-[#f3f1ea]/10 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#9e9b90]">
             <span>Active Tribes:</span>
@@ -1597,42 +1595,6 @@ export const PlayerZoneModal: React.FC<PlayerZoneModalProps> = ({
               ))
             )}
           </div>
-
-          {survivors.length > 0 && (
-            <div className="flex items-center gap-1.5">
-              {!confirmResetValley ? (
-                <button
-                  type="button"
-                  onClick={() => setConfirmResetValley(true)}
-                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#222724] hover:bg-[#312424] text-[11px] text-[#a8a599] hover:text-[#f0a39c] cursor-pointer"
-                >
-                  <RotateCcw className="w-3 h-3" />
-                  <span>Wipe Valley</span>
-                </button>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setConfirmResetValley(false);
-                      setEmbarkStep('map');
-                      onResetWorld();
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-[#c4453d] text-white text-[11px] font-semibold cursor-pointer"
-                  >
-                    Confirm Wipe All
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmResetValley(false)}
-                    className="px-2 py-1 rounded-lg bg-[#262c29] text-[#d6d2c6] text-[11px] cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                </>
-              )}
-            </div>
-          )}
         </div>
       </div>
     </div>

@@ -125,7 +125,7 @@ export const LAKE_RX = 10.5;
 export const LAKE_RZ = 7.6;
 
 // Shallow natural stone fords so tribes & wildlife cross east <-> west easily
-const FORD_Z_LOCATIONS = [-17, 12];
+export const FORD_Z_LOCATIONS = [-17, 12];
 
 export function getRiverCenterX(z: number): number {
   return -15.5 + Math.sin(z * 0.052) * 6.8 + Math.cos(z * 0.025) * 1.8;
@@ -133,6 +133,24 @@ export function getRiverCenterX(z: number): number {
 
 export function getRiverHalfWidth(z: number): number {
   return 2.6 + Math.sin(z * 0.09 + 1.1) * 0.45;
+}
+
+export function getRiverSide(x: number, z: number): 'west' | 'east' {
+  return x < getRiverCenterX(z) ? 'west' : 'east';
+}
+
+export function getNearestFordPoint(x: number, z: number): { x: number; z: number } {
+  let bestZ = FORD_Z_LOCATIONS[0];
+  let bestDist = Infinity;
+  for (const fz of FORD_Z_LOCATIONS) {
+    const fx = getRiverCenterX(fz);
+    const d = Math.hypot(x - fx, z - fz);
+    if (d < bestDist) {
+      bestDist = d;
+      bestZ = fz;
+    }
+  }
+  return { x: getRiverCenterX(bestZ), z: bestZ };
 }
 
 export function getRiverPolyline(): [number, number][] {
@@ -336,12 +354,29 @@ export function isInWater(x: number, z: number, margin = 0.2): boolean {
 export function isWalkable(x: number, z: number): boolean {
   const dist = Math.hypot(x, z);
   if (dist > PLAYABLE_RADIUS) return false;
-  if (isInWater(x, z, 0.14)) return false;
+  // Stay well back from wet riverbanks & lake shores unless crossing directly on a raised stone ford
+  const waterMargin = isNearFord(x, z) ? 0.14 : 0.26;
+  if (isInWater(x, z, waterMargin)) return false;
   const h = groundHeightAt(x, z);
   const hx = groundHeightAt(x + 0.7, z);
   const hz = groundHeightAt(x, z + 0.7);
   const slope = Math.hypot(hx - h, hz - h) / 0.7;
   return slope < 0.62;
+}
+
+/** Returns true if a straight-line walk from A to B would step into river or lake water. */
+export function segmentCrossesWater(ax: number, az: number, bx: number, bz: number): boolean {
+  const dist = Math.hypot(bx - ax, bz - az);
+  if (dist < 1.2) return false;
+  const steps = Math.min(28, Math.max(3, Math.ceil(dist / 1.45)));
+  for (let i = 1; i < steps; i++) {
+    const t = i / steps;
+    const px = ax + (bx - ax) * t;
+    const pz = az + (bz - az) * t;
+    const margin = isNearFord(px, pz) ? 0.12 : 0.24;
+    if (isInWater(px, pz, margin)) return true;
+  }
+  return false;
 }
 
 export function findNearestWalkableSpot(

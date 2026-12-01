@@ -1,5 +1,16 @@
 export type GamePhase = 'title' | 'playing' | 'paused' | 'fallen';
 
+export type SeasonType = 'spring' | 'summer' | 'autumn' | 'winter';
+
+export interface ActiveWorldEvent {
+  id: string;
+  kind: 'festival' | 'wanderer' | 'heatwave' | 'blizzard' | 'harvest' | 'bear_sighting';
+  title: string;
+  description: string;
+  remainingSec: number;
+  startedDay: number;
+}
+
 export type WeatherType = 'clear' | 'rain' | 'icy' | 'snow' | 'storm';
 export type WeatherMode = 'live' | 'auto' | WeatherType;
 
@@ -58,6 +69,9 @@ export type AIActionType =
   | 'slacking'
   | 'fleeing'
   | 'grieving'
+  | 'celebrating'
+  | 'stealing'
+  | 'gifting'
   | 'dead';
 
 export type TraitId =
@@ -182,7 +196,7 @@ export const JOB_LABELS: Record<AIJobRole, string> = {
   caretaker: 'Hearth Caretaker',
 };
 
-export type WildlifeKind = 'deer' | 'rabbit' | 'wolf';
+export type WildlifeKind = 'deer' | 'rabbit' | 'wolf' | 'bear' | 'wanderer';
 
 export interface WildlifeEntity {
   id: string;
@@ -318,7 +332,11 @@ export type BrainFocus =
   | 'streak'
   | 'dress'
   | 'heckle'
-  | 'slack_off';
+  | 'slack_off'
+  | 'celebrate'
+  | 'gift'
+  | 'steal'
+  | 'breakaway';
 
 export interface BrainDirective {
   focus: BrainFocus;
@@ -342,6 +360,12 @@ export interface BrainStatus {
   model: string;
   lastError: string | null;
   totalThoughts: number;
+  callsToday?: number;
+  totalInputTokens?: number;
+  totalOutputTokens?: number;
+  estimatedCostUsd?: number;
+  intervalSec?: number;
+  paused?: boolean;
 }
 
 export interface HudSettlerOpinion {
@@ -362,6 +386,11 @@ export interface SurvivorState {
   tunicColor: string;
   appearance?: SettlerAppearance;
   householdId: string;
+  factionName?: string;
+  lifeStage?: 'child' | 'adult';
+  parentIds?: [string, string];
+  parentNames?: [string, string];
+  pendingWhisper?: string | null;
   homeX: number;
   homeZ: number;
   ownerUid: string | null;
@@ -410,7 +439,7 @@ export interface SurvivorState {
   alive: boolean;
   causeOfDeath: string | null;
   carryVisual: 'none' | 'wood' | 'stone' | 'food';
-  toolVisual: 'none' | 'axe' | 'pickaxe' | 'hammer' | 'torch' | 'spear' | 'shovel' | 'cane';
+  toolVisual: 'none' | 'axe' | 'pickaxe' | 'hammer' | 'torch' | 'spear' | 'shovel' | 'cane' | 'lute';
   workSwingPhase: number;
   walkCycle: number;
   hitFlash: number;
@@ -557,11 +586,15 @@ export interface HudSurvivorSummary {
   isLeader: boolean;
   actionLabel: string;
   householdId: string;
+  factionName?: string;
+  lifeStage?: 'child' | 'adult';
 }
 
 export interface HudSnapshot {
   phase: GamePhase;
   day: number;
+  season: SeasonType;
+  activeWorldEvent: ActiveWorldEvent | null;
   timeOfDay: number; // 0..1 (0.25 = 06:00, 0.5 = 12:00, 0.75 = 18:00)
   timeString: string;
   dayPhaseLabel: string;
@@ -583,6 +616,7 @@ export interface HudSnapshot {
   placementMode: PlacementMode;
   zoneNotice: string | null;
   followSurvivor: boolean;
+  followCamMode: 'orbit' | 'shoulder';
   muted: boolean;
   selectedSurvivorId: string;
   leaderId: string | null;
@@ -600,6 +634,10 @@ export interface HudSnapshot {
     tunicColor: string;
     appearance?: SettlerAppearance;
     householdId: string;
+    factionName?: string;
+    lifeStage?: 'child' | 'adult';
+    parentNames?: [string, string];
+    pendingWhisper?: string | null;
     traits: TraitId[];
     job: AIJobRole;
     isLeader: boolean;
@@ -864,7 +902,22 @@ export type ServerFxEvent =
   | { type: 'meteor_impact'; x: number; z: number; destroyedStructures: { x: number; z: number }[] }
   | { type: 'harvest'; x: number; z: number; kind: ResourceKind; depleted: boolean }
   | { type: 'structure_completed'; x: number; z: number; kind: StructureKind }
-  | { type: 'social'; kind: 'chat' | 'trade' | 'partner' | 'child' | 'argue' | 'vote'; x: number; z: number }
+  | {
+      type: 'social';
+      kind:
+        | 'chat'
+        | 'trade'
+        | 'partner'
+        | 'child'
+        | 'argue'
+        | 'vote'
+        | 'celebrate'
+        | 'steal'
+        | 'gift'
+        | 'breakaway';
+      x: number;
+      z: number;
+    }
   | { type: 'zone_denied'; x: number; z: number; ownerName: string }
   | { type: 'sound'; kind: 'chop' | 'mine' | 'build' | 'complete' | 'bless' }
   | { type: 'natural_lightning'; x: number; z: number };
@@ -873,6 +926,8 @@ export interface ServerWorldState {
   serverTimeMs: number;
   startedAtMs: number;
   day: number;
+  season?: SeasonType;
+  activeWorldEvent?: ActiveWorldEvent | null;
   timeOfDay: number;
   realTimeSynced: boolean;
   speed: number;

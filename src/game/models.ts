@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { ProceduralTextureSet } from './textures';
 import type {
   ResourceKind,
+  SeasonType,
   SettlerAppearance,
   StructureKind,
   TraitId,
@@ -36,122 +37,148 @@ export interface SharedMaterialLibrary {
   skin: THREE.MeshStandardMaterial;
   leather: THREE.MeshStandardMaterial;
   contactShadow: THREE.MeshBasicMaterial;
-  updateAtmosphere: (nightFactor: number, snowCover: number, iceCover?: number) => void;
+  updateAtmosphere: (
+    nightFactor: number,
+    snowCover: number,
+    iceCover?: number,
+    season?: SeasonType
+  ) => void;
   dispose: () => void;
 }
 
 export function createMaterialLibrary(textures: ProceduralTextureSet): SharedMaterialLibrary {
   const bark = new THREE.MeshStandardMaterial({
     map: textures.bark,
-    color: new THREE.Color('#78583f'),
+    color: new THREE.Color('#7a593f'),
+    flatShading: true,
     roughness: 0.94,
     metalness: 0.0,
   });
 
-  const pineBase = new THREE.Color('#2c5539');
-  const pineSnow = new THREE.Color('#b9cdd6');
+  const pineBase = new THREE.Color('#2d5d3d');
+  const pineAutumn = new THREE.Color('#315437');
+  const pineSnow = new THREE.Color('#c2d6df');
   const pineLeaf = new THREE.MeshStandardMaterial({
     color: pineBase.clone(),
-    roughness: 0.86,
+    flatShading: true,
+    roughness: 0.85,
     metalness: 0.0,
   });
 
-  const oakBase = new THREE.Color('#4d7c3e');
-  const oakSnow = new THREE.Color('#c8d8dc');
+  const oakBase = new THREE.Color('#538a42');
+  const oakSpring = new THREE.Color('#66a34c');
+  const oakAutumn = new THREE.Color('#c96e32');
+  const oakSnow = new THREE.Color('#cddde2');
   const oakLeaf = new THREE.MeshStandardMaterial({
     color: oakBase.clone(),
+    flatShading: true,
     roughness: 0.82,
     metalness: 0.0,
   });
 
-  const bushBase = new THREE.Color('#3c6d36');
-  const bushSnow = new THREE.Color('#bccfd4');
+  const bushBase = new THREE.Color('#42783a');
+  const bushSpring = new THREE.Color('#569146');
+  const bushAutumn = new THREE.Color('#a67536');
+  const bushSnow = new THREE.Color('#c0d4da');
   const bushLeaf = new THREE.MeshStandardMaterial({
     color: bushBase.clone(),
+    flatShading: true,
     roughness: 0.84,
     metalness: 0.0,
   });
 
   const berry = new THREE.MeshStandardMaterial({
-    color: new THREE.Color('#c83246'),
+    color: new THREE.Color('#d1354a'),
+    flatShading: true,
     roughness: 0.28,
     metalness: 0.05,
   });
 
   const stone = new THREE.MeshStandardMaterial({
     map: textures.stone,
-    color: new THREE.Color('#9ea4a8'),
+    color: new THREE.Color('#a3a9ad'),
+    flatShading: true,
     roughness: 0.88,
     metalness: 0.06,
   });
 
   const stoneDark = new THREE.MeshStandardMaterial({
     map: textures.stone,
-    color: new THREE.Color('#666d73'),
+    color: new THREE.Color('#686f76'),
+    flatShading: true,
     roughness: 0.92,
     metalness: 0.08,
   });
 
   const moss = new THREE.MeshStandardMaterial({
-    color: new THREE.Color('#5a7a42'),
+    color: new THREE.Color('#5f8545'),
+    flatShading: true,
     roughness: 0.95,
     metalness: 0.0,
   });
 
   const wood = new THREE.MeshStandardMaterial({
     map: textures.woodPlank,
-    color: new THREE.Color('#b98b5c'),
-    roughness: 0.72,
+    color: new THREE.Color('#bf8f5e'),
+    flatShading: true,
+    roughness: 0.74,
     metalness: 0.04,
   });
 
   const woodDark = new THREE.MeshStandardMaterial({
     map: textures.woodPlank,
-    color: new THREE.Color('#6e4c30'),
+    color: new THREE.Color('#704d31'),
+    flatShading: true,
     roughness: 0.82,
     metalness: 0.04,
   });
 
-  const shingleBase = new THREE.Color('#91533c');
-  const shingleSnow = new THREE.Color('#dbe4ec');
+  const shingleBase = new THREE.Color('#99563d');
+  const shingleSnow = new THREE.Color('#dfe8f0');
   const shingle = new THREE.MeshStandardMaterial({
     map: textures.shingle,
     color: shingleBase.clone(),
+    flatShading: true,
     roughness: 0.86,
     metalness: 0.05,
   });
 
-  const slateBase = new THREE.Color('#4a5a68');
-  const slateSnow = new THREE.Color('#d6e1ea');
+  const slateBase = new THREE.Color('#4c5e6e');
+  const slateSnow = new THREE.Color('#d8e4ed');
   const slateRoof = new THREE.MeshStandardMaterial({
     map: textures.shingle,
     color: slateBase.clone(),
-    roughness: 0.62,
+    flatShading: true,
+    roughness: 0.64,
     metalness: 0.16,
   });
 
   const plaster = new THREE.MeshStandardMaterial({
-    color: new THREE.Color('#ddd4c3'),
+    color: new THREE.Color('#e2dac9'),
+    flatShading: true,
     roughness: 0.9,
     metalness: 0.0,
   });
 
-  const thatchBase = new THREE.Color('#bca162');
-  const thatchSnow = new THREE.Color('#dde5ec');
+  const thatchBase = new THREE.Color('#c4a866');
+  const thatchSnow = new THREE.Color('#e0e8ef');
   const thatch = new THREE.MeshStandardMaterial({
     color: thatchBase.clone(),
+    flatShading: true,
     roughness: 0.96,
     metalness: 0.0,
   });
 
   const metal = new THREE.MeshStandardMaterial({
-    color: new THREE.Color('#8e99a4'),
+    color: new THREE.Color('#929ea9'),
+    flatShading: true,
     roughness: 0.28,
     metalness: 0.86,
   });
 
   const brass = new THREE.MeshStandardMaterial({
-    color: new THREE.Color('#d2a24c'),
+    color: new THREE.Color('#d8a84f'),
+    flatShading: true,
     roughness: 0.25,
     metalness: 0.88,
   });
@@ -241,12 +268,25 @@ export function createMaterialLibrary(textures: ProceduralTextureSet): SharedMat
 
   const iceGlaze = new THREE.Color('#b6d6e6');
 
-  const updateAtmosphere = (nightFactor: number, snowCover: number, iceCover = 0) => {
+  const updateAtmosphere = (
+    nightFactor: number,
+    snowCover: number,
+    iceCover = 0,
+    season: SeasonType = 'spring'
+  ) => {
     windowGlass.emissiveIntensity = THREE.MathUtils.lerp(0.06, 1.9, nightFactor);
-    const frostT = Math.max(snowCover, iceCover * 0.52);
-    pineLeaf.color.copy(pineBase).lerp(iceCover > snowCover ? iceGlaze : pineSnow, frostT * 0.55);
-    oakLeaf.color.copy(oakBase).lerp(iceCover > snowCover ? iceGlaze : oakSnow, frostT * 0.5);
-    bushLeaf.color.copy(bushBase).lerp(iceCover > snowCover ? iceGlaze : bushSnow, frostT * 0.52);
+    const winterBoost = season === 'winter' ? 0.28 : 0;
+    const frostT = Math.min(1, Math.max(snowCover + winterBoost, iceCover * 0.52));
+
+    const pineTarget = season === 'autumn' ? pineAutumn : pineBase;
+    const oakTarget =
+      season === 'autumn' ? oakAutumn : season === 'spring' ? oakSpring : oakBase;
+    const bushTarget =
+      season === 'autumn' ? bushAutumn : season === 'spring' ? bushSpring : bushBase;
+
+    pineLeaf.color.copy(pineTarget).lerp(iceCover > snowCover ? iceGlaze : pineSnow, frostT * 0.55);
+    oakLeaf.color.copy(oakTarget).lerp(iceCover > snowCover ? iceGlaze : oakSnow, frostT * 0.52);
+    bushLeaf.color.copy(bushTarget).lerp(iceCover > snowCover ? iceGlaze : bushSnow, frostT * 0.54);
     shingle.color.copy(shingleBase).lerp(iceCover > snowCover ? iceGlaze : shingleSnow, frostT * 0.72);
     slateRoof.color.copy(slateBase).lerp(iceCover > snowCover ? iceGlaze : slateSnow, frostT * 0.72);
     thatch.color.copy(thatchBase).lerp(iceCover > snowCover ? iceGlaze : thatchSnow, frostT * 0.68);
@@ -1170,11 +1210,152 @@ export function buildWildlifeRig(kind: WildlifeKind, mats: SharedMaterialLibrary
     brush.position.set(0, -0.08, -0.2);
     tail.add(brush);
     bodyPivot.add(tail);
+  } else if (kind === 'bear') {
+    // Stylized low-poly Grizzly Bear
+    addContactShadow(root, 1.1, mats.contactShadow);
+    const fur = new THREE.MeshStandardMaterial({
+      color: '#5c3c24',
+      flatShading: true,
+      roughness: 0.92,
+    });
+    const darkFur = new THREE.MeshStandardMaterial({
+      color: '#3f2817',
+      flatShading: true,
+      roughness: 0.94,
+    });
+    const muzzleMat = new THREE.MeshStandardMaterial({
+      color: '#8c694a',
+      flatShading: true,
+      roughness: 0.88,
+    });
+    customMats.push(fur, darkFur, muzzleMat);
+
+    const torso = new THREE.Mesh(new THREE.DodecahedronGeometry(0.68, 0), fur);
+    torso.scale.set(1.05, 0.92, 1.48);
+    torso.position.y = 0.88;
+    bodyPivot.add(torso);
+
+    const hump = new THREE.Mesh(new THREE.DodecahedronGeometry(0.48, 0), darkFur);
+    hump.position.set(0, 1.15, 0.34);
+    bodyPivot.add(hump);
+
+    const legGeo = new THREE.CylinderGeometry(0.15, 0.13, 0.66, 6);
+    [
+      [-0.34, 0.44],
+      [0.34, 0.44],
+      [-0.34, -0.44],
+      [0.34, -0.44],
+    ].forEach(([lx, lz]) => {
+      const leg = new THREE.Group();
+      leg.position.set(lx, 0.62, lz);
+      const limb = new THREE.Mesh(legGeo, darkFur);
+      limb.position.y = -0.3;
+      leg.add(limb);
+      bodyPivot.add(leg);
+      legs.push(leg);
+    });
+
+    head.position.set(0, 1.05, 0.92);
+    const skull = new THREE.Mesh(new THREE.DodecahedronGeometry(0.36, 0), fur);
+    head.add(skull);
+    const snout = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.2, 0.26), muzzleMat);
+    snout.position.set(0, -0.06, 0.3);
+    head.add(snout);
+    const earGeo = new THREE.DodecahedronGeometry(0.1, 0);
+    [-0.24, 0.24].forEach((ex) => {
+      const ear = new THREE.Mesh(earGeo, darkFur);
+      ear.position.set(ex, 0.26, -0.02);
+      head.add(ear);
+    });
+    const eyeGeo = new THREE.SphereGeometry(0.036, 6, 5);
+    const eL = new THREE.Mesh(eyeGeo, eyeMat);
+    eL.position.set(-0.14, 0.06, 0.26);
+    const eR = new THREE.Mesh(eyeGeo, eyeMat);
+    eR.position.set(0.14, 0.06, 0.26);
+    head.add(eL, eR);
+    bodyPivot.add(head);
+
+    tail = new THREE.Group();
+    tail.position.set(0, 0.86, -0.92);
+    const stub = new THREE.Mesh(new THREE.DodecahedronGeometry(0.14, 0), darkFur);
+    tail.add(stub);
+    bodyPivot.add(tail);
+  } else if (kind === 'wanderer') {
+    // Traveling Merchant / Wanderer visitor with hooded cloak, pack & glowing lantern staff
+    addContactShadow(root, 0.72, mats.contactShadow);
+    const cloakMat = new THREE.MeshStandardMaterial({
+      color: '#6b3e72',
+      flatShading: true,
+      roughness: 0.86,
+    });
+    const trimMat = new THREE.MeshStandardMaterial({
+      color: '#dfa852',
+      flatShading: true,
+      roughness: 0.45,
+      metalness: 0.3,
+    });
+    customMats.push(cloakMat, trimMat);
+
+    const robe = new THREE.Mesh(new THREE.ConeGeometry(0.46, 1.25, 7), cloakMat);
+    robe.position.y = 0.76;
+    bodyPivot.add(robe);
+
+    const mantle = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.42, 0.32, 7), trimMat);
+    mantle.position.y = 1.12;
+    bodyPivot.add(mantle);
+
+    const pack = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.56, 0.34), mats.leather);
+    pack.position.set(0, 1.0, -0.32);
+    bodyPivot.add(pack);
+    const packRoll = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.5, 6), mats.clothCream);
+    packRoll.rotation.z = Math.PI / 2;
+    packRoll.position.set(0, 1.32, -0.32);
+    bodyPivot.add(packRoll);
+
+    // Legs
+    const legGeo = new THREE.BoxGeometry(0.15, 0.32, 0.22);
+    [-0.14, 0.14].forEach((lx) => {
+      const leg = new THREE.Group();
+      leg.position.set(lx, 0.26, 0);
+      const boot = new THREE.Mesh(legGeo, mats.woodDark);
+      boot.position.y = -0.12;
+      leg.add(boot);
+      bodyPivot.add(leg);
+      legs.push(leg);
+    });
+
+    // Hooded head + wide traveler hat
+    head.position.set(0, 1.48, 0);
+    const face = new THREE.Mesh(new THREE.SphereGeometry(0.2, 7, 6), mats.skin);
+    head.add(face);
+    const hood = new THREE.Mesh(new THREE.ConeGeometry(0.32, 0.45, 7), cloakMat);
+    hood.position.set(0, 0.16, -0.02);
+    head.add(hood);
+    const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.44, 0.05, 8), mats.leather);
+    brim.position.set(0, 0.1, 0);
+    head.add(brim);
+    bodyPivot.add(head);
+
+    // Lantern walking staff
+    const staff = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.028, 1.75, 5), mats.woodDark);
+    staff.position.set(0.44, 0.92, 0.18);
+    bodyPivot.add(staff);
+    const lamp = new THREE.Mesh(new THREE.OctahedronGeometry(0.14, 0), mats.flameInner);
+    lamp.position.set(0.44, 1.82, 0.24);
+    bodyPivot.add(lamp);
   } else {
     // Rabbit
     addContactShadow(root, 0.36, mats.contactShadow);
-    const fur = new THREE.MeshStandardMaterial({ color: '#d4cab8', roughness: 0.92 });
-    const earInner = new THREE.MeshStandardMaterial({ color: '#d9a4a0', roughness: 0.85 });
+    const fur = new THREE.MeshStandardMaterial({
+      color: '#d4cab8',
+      flatShading: true,
+      roughness: 0.92,
+    });
+    const earInner = new THREE.MeshStandardMaterial({
+      color: '#d9a4a0',
+      flatShading: true,
+      roughness: 0.85,
+    });
     customMats.push(fur, earInner);
 
     const torso = new THREE.Mesh(new THREE.SphereGeometry(0.24, 8, 7), fur);
@@ -1251,9 +1432,10 @@ export interface SurvivorRig {
   toolSpear: THREE.Group;
   toolShovel: THREE.Group;
   toolCane: THREE.Group;
+  toolLute: THREE.Group;
   setVisuals: (
     carry: 'none' | 'wood' | 'stone' | 'food',
-    tool: 'none' | 'axe' | 'pickaxe' | 'hammer' | 'torch' | 'spear' | 'shovel' | 'cane'
+    tool: 'none' | 'axe' | 'pickaxe' | 'hammer' | 'torch' | 'spear' | 'shovel' | 'cane' | 'lute'
   ) => void;
   setTraitsAndRole: (opts: {
     traits: TraitId[];
@@ -1261,6 +1443,7 @@ export interface SurvivorRig {
     hasFurCloak: boolean;
     hasMobilityAid: boolean;
     isStreaking?: boolean;
+    lifeStage?: 'child' | 'adult';
     speechText: string | null;
   }) => void;
   setSelected: (selected: boolean) => void;
@@ -1361,6 +1544,7 @@ export function buildSurvivorRig(
   const makeStdMat = (hex: string, roughness: number, metalness = 0.02) => {
     const m = new THREE.MeshStandardMaterial({
       color: new THREE.Color(hex),
+      flatShading: true,
       roughness,
       metalness,
     });
@@ -1720,6 +1904,22 @@ export function buildSurvivorRig(
   toolCane.add(caneGrip);
   rightArm.add(toolCane);
 
+  // Campfire Lute Instrument (displayed when celebrating & playing music)
+  const toolLute = new THREE.Group();
+  toolLute.position.set(-0.18, -0.22, 0.24);
+  toolLute.rotation.set(0.25, 0.15, -0.45);
+  toolLute.visible = false;
+  const luteBody = new THREE.Mesh(new THREE.DodecahedronGeometry(0.2, 0), mats.wood);
+  luteBody.scale.set(0.9, 1.15, 0.5);
+  toolLute.add(luteBody);
+  const luteNeck = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.44, 0.05), mats.woodDark);
+  luteNeck.position.set(0, 0.34, 0);
+  toolLute.add(luteNeck);
+  const lutePeg = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.06, 0.05), mats.brass);
+  lutePeg.position.set(0, 0.56, 0);
+  toolLute.add(lutePeg);
+  rightArm.add(toolLute);
+
   // Dynamic overhead Speech Bubble Sprite (updated only when speechText changes)
   const speechMat = new THREE.SpriteMaterial({
     transparent: true,
@@ -1740,7 +1940,7 @@ export function buildSurvivorRig(
 
   const setVisuals = (
     carry: 'none' | 'wood' | 'stone' | 'food',
-    tool: 'none' | 'axe' | 'pickaxe' | 'hammer' | 'torch' | 'spear' | 'shovel' | 'cane'
+    tool: 'none' | 'axe' | 'pickaxe' | 'hammer' | 'torch' | 'spear' | 'shovel' | 'cane' | 'lute'
   ) => {
     carryWood.visible = carry === 'wood';
     carryStone.visible = carry === 'stone';
@@ -1752,29 +1952,46 @@ export function buildSurvivorRig(
     toolSpear.visible = tool === 'spear';
     toolShovel.visible = tool === 'shovel';
     toolCane.visible = tool === 'cane';
+    toolLute.visible = tool === 'lute';
   };
 
   const normalRightBoot = rightLeg.getObjectByName('normal_boot');
   const pegRightLeg = rightLeg.getObjectByName('peg_leg');
   let lastStreaking = false;
+  let lastChild = false;
 
   const setTraitsAndRole: SurvivorRig['setTraitsAndRole'] = ({
     traits,
     isLeader,
     hasFurCloak,
     isStreaking,
+    lifeStage,
     speechText,
   }) => {
     const streaking = Boolean(isStreaking);
+    const isChild = lifeStage === 'child';
     const isBlind = traits.includes('blind');
     const isOneLegged = traits.includes('one_legged');
     blindfold.visible = isBlind;
     eyeL.visible = !isBlind;
     eyeR.visible = !isBlind;
-    leaderCrown.visible = isLeader;
+    leaderCrown.visible = isLeader && !isChild;
     furCloak.visible = hasFurCloak && !streaking;
     if (normalRightBoot) normalRightBoot.visible = !isOneLegged;
     if (pegRightLeg) pegRightLeg.visible = isOneLegged;
+
+    if (isChild !== lastChild) {
+      lastChild = isChild;
+      if (isChild) {
+        bodyPivot.scale.set(0.66, 0.64, 0.66);
+        head.scale.set(1.22, 1.22, 1.22);
+        speechSprite.position.y = 1.98;
+      } else {
+        bodyPivot.scale.set(1, 1, 1);
+        head.scale.set(1, 1, 1);
+        speechSprite.position.y = 2.52;
+      }
+    }
 
     if (streaking !== lastStreaking) {
       lastStreaking = streaking;
@@ -1828,6 +2045,7 @@ export function buildSurvivorRig(
     toolSpear,
     toolShovel,
     toolCane,
+    toolLute,
     setVisuals,
     setTraitsAndRole,
     setSelected: (selected: boolean) => {

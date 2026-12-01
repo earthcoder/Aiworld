@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
+import { AdminDashboardModal } from './components/AdminDashboardModal';
 import { HudOverlay } from './components/HudOverlay';
 import { PlayerZoneModal } from './components/PlayerZoneModal';
 import { TitleOverlay } from './components/TitleOverlay';
@@ -12,6 +13,12 @@ import {
 } from './firebase';
 import { HearthvaleEngine, type PlacementDraft } from './game/engine';
 import type { AuthUserInfo, GodTool, HudSnapshot, WeatherMode } from './game/types';
+
+function checkAdminUrlRoute(): boolean {
+  if (typeof window === 'undefined') return false;
+  const params = new URLSearchParams(window.location.search);
+  return params.get('admin') === '1' || window.location.hash === '#admin';
+}
 
 export default function App() {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
@@ -28,12 +35,26 @@ export default function App() {
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true
   );
   const [showPlayerModal, setShowPlayerModal] = useState(false);
+  const [showAdminModal, setShowAdminModal] = useState(() => checkAdminUrlRoute());
   const [webglLost, setWebglLost] = useState(false);
 
   const [authUser, setAuthUser] = useState<AuthUserInfo | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [actionFeedback, setActionFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const isAdminUser = Boolean(
+    authUser?.email && authUser.email.trim().toLowerCase() === 'earthcoder@gmail.com'
+  );
+
+  // Listen for #admin hash navigation so the server owner can open the hidden Admin Console anytime
+  useEffect(() => {
+    const onHash = () => {
+      if (checkAdminUrlRoute()) setShowAdminModal(true);
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
 
   // Mount Three.js engine once in an isolated container so React UI never resets WebGL
   useEffect(() => {
@@ -58,9 +79,11 @@ export default function App() {
                 ? `Tribe renamed to "${result.zone?.label || 'updated'}"!`
                 : result.action === 'disbandTribe'
                   ? 'Your tribe disbanded—pick a new zone and customize 5 fresh settlers.'
-                  : result.action === 'spawnSurvivor'
-                    ? 'Your AI resident and protected tribe zone have arrived in the valley!'
-                    : 'Protected tribe zone updated!';
+                  : result.action === 'whisper'
+                    ? 'Your quiet whisper drifted into their thoughts.'
+                    : result.action === 'spawnSurvivor'
+                      ? 'Your AI resident and protected tribe zone have arrived in the valley!'
+                      : 'Protected tribe zone updated!';
         setActionFeedback({ ok: true, text: msg });
         if (result.action === 'spawnSquad') {
           setShowPlayerModal(false);
@@ -171,7 +194,9 @@ export default function App() {
       }
 
       if (e.code === 'Escape') {
-        if (hud.placementMode !== 'none') {
+        if (showAdminModal) {
+          setShowAdminModal(false);
+        } else if (hud.placementMode !== 'none') {
           engine.cancelPlacementMode();
         } else if (showPlayerModal) {
           setShowPlayerModal(false);
@@ -240,7 +265,7 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hud, showPlayerModal]);
+  }, [hud, showPlayerModal, showAdminModal]);
 
   const handleSelectTool = (tool: GodTool) => engineRef.current?.setTool(tool);
   const handleSelectWeather = (mode: WeatherMode) => engineRef.current?.setWeatherMode(mode);
@@ -410,6 +435,9 @@ export default function App() {
           onReincarnate={() => engineRef.current?.reincarnateSurvivor()}
           onCloseInspect={() => engineRef.current?.clearInspect()}
           onRequestThought={(id) => engineRef.current?.requestSettlerThought(id)}
+          onWhisper={(id, msg) => engineRef.current?.whisperToSettler(id, msg)}
+          isAdminUser={isAdminUser}
+          onOpenAdmin={() => setShowAdminModal(true)}
           onRefreshLocation={() =>
             engineRef.current
               ? engineRef.current.detectLocationAndWeather(true)
@@ -444,6 +472,25 @@ export default function App() {
           onFocusZone={(zone) => engineRef.current?.focusCameraAt(zone.x, zone.z)}
           onFocusPosition={(x, z) => engineRef.current?.focusCameraAt(x, z)}
           onClose={() => setShowPlayerModal(false)}
+        />
+      )}
+
+      {showAdminModal && (
+        <AdminDashboardModal
+          authUser={authUser}
+          getAuthToken={async () => {
+            try {
+              return firebaseUserRef.current ? await firebaseUserRef.current.getIdToken() : null;
+            } catch {
+              return null;
+            }
+          }}
+          onClose={() => {
+            setShowAdminModal(false);
+            if (window.location.hash === '#admin') {
+              window.history.replaceState(null, '', window.location.pathname + window.location.search);
+            }
+          }}
         />
       )}
     </div>

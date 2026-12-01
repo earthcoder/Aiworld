@@ -459,7 +459,12 @@ const VALID_GOD_TOOLS = new Set<GodTool>([
 
 async function createServer() {
   const app = express();
-  app.use(express.json({ limit: '16kb' }));
+  const smallJsonParser = express.json({ limit: '16kb' });
+  const restoreJsonParser = express.json({ limit: '2mb' });
+  app.use((req, res, next) => {
+    if (req.path === '/api/admin/restore') return next();
+    return smallJsonParser(req, res, next);
+  });
 
   const httpServer = http.createServer(app);
   const wss = new WebSocketServer({
@@ -530,6 +535,7 @@ async function createServer() {
     worldSim.setConnectedObservers(wss.clients.size);
     const visitorIp = extractClientIp(req as unknown as express.Request);
     let lastPowerMs = 0;
+    let lastWhisperMs = 0;
     let wsAuth: VerifiedFirebaseUser | null = null;
 
     // Immediately send full authoritative world state on connect/reconnect
@@ -826,6 +832,34 @@ async function createServer() {
             }
             break;
           }
+          case 'world:whisper': {
+            const now = Date.now();
+            if (now - lastWhisperMs < 5_000) {
+              ws.send(
+                JSON.stringify({
+                  type: 'player:actionResult',
+                  action: 'whisper',
+                  ok: false,
+                  error: 'Wait a few seconds before whispering another thought.',
+                })
+              );
+              break;
+            }
+            const survivorId = typeof msg.survivorId === 'string' ? msg.survivorId : '';
+            const message = typeof msg.message === 'string' ? msg.message : '';
+            const result = worldSim.whisperToSettler(survivorId, message);
+            if (result.ok) lastWhisperMs = now;
+            ws.send(
+              JSON.stringify({
+                type: 'player:actionResult',
+                action: 'whisper',
+                ok: result.ok,
+                error: result.error,
+                survivorId,
+              })
+            );
+            break;
+          }
           case 'world:setLocationLock': {
             if (typeof msg.locked === 'boolean') {
               worldSim.setLocationLocked(msg.locked);
@@ -878,7 +912,26 @@ async function createServer() {
     res.json(worldSim.getHealthSummary());
   });
 
-  // Admin-only status & world reset endpoints (never exposed publicly in the UI)
+  // Whisper a gut-feeling intuition into an individual settler's mind
+  const whisperCooldownByIp = new Map<string, number>();
+  app.post('/api/world/whisper', (req, res) => {
+    const ipKey = extractClientIp(req) || req.socket?.remoteAddress || 'local';
+    const now = Date.now();
+    const prev = whisperCooldownByIp.get(ipKey) ?? 0;
+    if (now - prev < 5_000) {
+      return res.status(429).json({ ok: false, error: 'Wait a few seconds before whispering again.' });
+    }
+    const survivorId = typeof req.body?.survivorId === 'string' ? req.body.survivorId : '';
+    const message = typeof req.body?.message === 'string' ? req.body.message : '';
+    const result = worldSim.whisperToSettler(survivorId, message);
+    if (!result.ok) {
+      return res.status(400).json(result);
+    }
+    whisperCooldownByIp.set(ipKey, now);
+    return res.json(result);
+  });
+
+  // Admin-only telemetry, controls, backup, restore & reset endpoints
   app.get('/api/admin/status', async (req, res) => {
     const auth = await authorizeAdminRequest(req);
     if (!auth.ok) {
@@ -887,9 +940,66 @@ async function createServer() {
     return res.json({
       ok: true,
       actor: auth.actor,
-      world: worldSim.getHealthSummary(),
+      world: worldSim.getAdminTelemetry(),
     });
   });
+
+  app.post('/api/admin/config', async (req, res) => {
+    const auth = await authorizeAdminRequest(req);
+    if (!auth.ok) {
+      return res.status(auth.status).json({ ok: false, error: auth.error });
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const brainPaused = typeof body.brainPaused === 'boolean' ? body.brainPaused : undefined;
+    const brainIntervalSec =
+      typeof body.brainIntervalSec === 'number' && Number.isFinite(body.brainIntervalSec)
+        ? body.brainIntervalSec
+        : undefined;
+    const speed =
+      typeof body.speed === 'number' && Number.isFinite(body.speed) ? body.speed : undefined;
+    const world = worldSim.updateAdminConfig({ brainPaused, brainIntervalSec, speed });
+    console.log(`[admin] Config updated by ${auth.actor}`, { brainPaused, brainIntervalSec, speed });
+    return res.json({ ok: true, actor: auth.actor, world });
+  });
+
+  app.get('/api/admin/backup', async (req, res) => {
+    const auth = await authorizeAdminRequest(req);
+    if (!auth.ok) {
+      return res.status(auth.status).json({ ok: false, error: auth.error });
+    }
+    const snapshot = worldSim.exportBackupSnapshot();
+    const filename = `hearthvale-backup-day${snapshot.day}.json`;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    return res.send(JSON.stringify(snapshot, null, 2));
+  });
+
+  app.post(
+    '/api/admin/restore',
+    async (req, res, next) => {
+      const auth = await authorizeAdminRequest(req);
+      if (!auth.ok) {
+        return res.status(auth.status).json({ ok: false, error: auth.error });
+      }
+      (req as express.Request & { adminActor?: string }).adminActor = auth.actor;
+      return next();
+    },
+    restoreJsonParser,
+    (req, res) => {
+      const actor = (req as express.Request & { adminActor?: string }).adminActor || 'admin';
+      const result = worldSim.restoreBackupSnapshot(req.body);
+      if (!result.ok) {
+        return res.status(400).json({ ok: false, error: result.error });
+      }
+      console.log(`[admin] World snapshot restored by ${actor}`);
+      return res.json({
+        ok: true,
+        actor,
+        message: 'World backup restored successfully.',
+        world: worldSim.getAdminTelemetry(),
+      });
+    }
+  );
 
   app.post('/api/admin/reset', async (req, res) => {
     const auth = await authorizeAdminRequest(req);

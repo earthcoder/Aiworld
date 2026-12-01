@@ -7,6 +7,7 @@ import {
   RESIDENT_TUNIC_PALETTE,
   rollStarterSquadDraft,
   runValleyElection,
+  separateCrowdedSettlers,
   stepSurvivorAI,
   stepWildlifeAI,
 } from './ai';
@@ -30,12 +31,14 @@ import {
   VALLEY_ZONES,
   type TerrainBundle,
 } from './terrain';
+import { getSeasonFromDay } from './terrainMath';
 import { createProceduralTextures, type ProceduralTextureSet } from './textures';
 import {
   formatDurationCompact,
   JOB_LABELS,
   STRUCTURE_BLUEPRINTS,
   TRAIT_CATALOG,
+  type ActiveWorldEvent,
   type BrainStatus,
   type ChronicleEntry,
   type ClimateForecastPoint,
@@ -49,6 +52,7 @@ import {
   type PlacementMode,
   type RealMapProfile,
   type ResourceKind,
+  type SeasonType,
   type ServerFxEvent,
   type ServerWorldState,
   type SquadMemberDraft,
@@ -68,7 +72,8 @@ export interface PlayerActionResult {
     | 'renameSurvivor'
     | 'renameZone'
     | 'claimZone'
-    | 'disbandTribe';
+    | 'disbandTribe'
+    | 'whisper';
   ok: boolean;
   error?: string;
   survivorId?: string;
@@ -283,12 +288,15 @@ export class HearthvaleEngine {
   private snowCover = 0;
   private iceCover = 0;
   private wetness = 0;
+  private season: SeasonType = 'spring';
+  private activeWorldEvent: ActiveWorldEvent | null = null;
   private activeTool: GodTool = 'observe';
   private placementMode: PlacementMode = 'none';
   private pendingPlacementDraft: PlacementDraft | null = null;
   private zoneNotice: string | null = null;
   private zoneNoticeTimer = 0;
   private followSurvivor = false;
+  private followCamMode: 'orbit' | 'shoulder' = 'orbit';
   private idCounter = 1;
 
   private resources: WorldResource[] = [];
@@ -383,6 +391,7 @@ export class HearthvaleEngine {
     this.controls.addEventListener('start', () => {
       if (this.followSurvivor) {
         this.followSurvivor = false;
+        this.followCamMode = 'orbit';
         this.pushHud(true);
       }
     });
@@ -637,7 +646,9 @@ export class HearthvaleEngine {
                       ? 'renameZone'
                       : msg.action === 'disbandTribe'
                         ? 'disbandTribe'
-                        : 'spawnSurvivor';
+                        : msg.action === 'whisper'
+                          ? 'whisper'
+                          : 'spawnSurvivor';
             const survivorIds = Array.isArray(msg.survivorIds)
               ? (msg.survivorIds as string[])
               : undefined;
@@ -964,6 +975,8 @@ export class HearthvaleEngine {
   private applyServerWorldState(state: ServerWorldState, isInit: boolean) {
     this.startedAtMs = state.startedAtMs;
     this.day = state.day;
+    this.season = state.season ?? getSeasonFromDay(state.day);
+    this.activeWorldEvent = state.activeWorldEvent ?? null;
     this.timeOfDay = state.timeOfDay;
     this.realTimeSynced = state.realTimeSynced;
     this.speed = state.speed;
@@ -2025,6 +2038,22 @@ export class HearthvaleEngine {
     return this.sendToServer({ type: 'brain:think', survivorId });
   }
 
+  public whisperToSettler(survivorId: string, message: string): boolean {
+    const clean = message.trim().slice(0, 140);
+    if (!survivorId || clean.length < 2) return false;
+    if (this.sendToServer({ type: 'world:whisper', survivorId, message: clean })) {
+      return true;
+    }
+    const target = this.survivors.find((s) => s.id === survivorId && s.alive);
+    if (target) {
+      target.pendingWhisper = clean;
+      target.thought = `A quiet gut feeling just crossed my mind: "${clean}"`;
+      this.pushHud(true);
+      return true;
+    }
+    return false;
+  }
+
   public startGame() {
     this.sound.unlock();
     const allDead = this.survivors.length > 0 && !this.survivors.some((s) => s.alive);
@@ -2112,7 +2141,21 @@ export class HearthvaleEngine {
   }
 
   public toggleFollow() {
-    this.followSurvivor = !this.followSurvivor;
+    if (!this.followSurvivor) {
+      this.followSurvivor = true;
+      this.followCamMode = 'orbit';
+    } else if (this.followCamMode === 'orbit') {
+      this.followCamMode = 'shoulder';
+    } else {
+      this.followSurvivor = false;
+      this.followCamMode = 'orbit';
+    }
+    this.pushHud(true);
+  }
+
+  public setFollowCamMode(mode: 'orbit' | 'shoulder') {
+    this.followSurvivor = true;
+    this.followCamMode = mode;
     this.pushHud(true);
   }
 
@@ -2996,6 +3039,7 @@ export class HearthvaleEngine {
         nextId: (prefix) => this.nextId(prefix),
       });
     }
+    separateCrowdedSettlers(this.survivors, isOfflineCatchup);
   }
 
   private stepSimulation(dt: number) {
@@ -3145,8 +3189,9 @@ export class HearthvaleEngine {
       this.torchLight.intensity = 0;
     }
 
-    this.materials.updateAtmosphere(nightAmount, this.snowCover, this.iceCover);
-    this.terrain.updateSnowCover(this.snowCover, this.wetness, this.iceCover);
+    const currentSeason = this.season || getSeasonFromDay(this.day);
+    this.materials.updateAtmosphere(nightAmount, this.snowCover, this.iceCover, currentSeason);
+    this.terrain.updateSnowCover(this.snowCover, this.wetness, this.iceCover, currentSeason);
   }
 
   private syncSurvivorMesh(dt: number) {
@@ -3179,6 +3224,7 @@ export class HearthvaleEngine {
         hasFurCloak: Boolean(s.hasFurCloak),
         hasMobilityAid: Boolean(s.hasMobilityAid),
         isStreaking: Boolean(s.isStreaking),
+        lifeStage: s.lifeStage ?? 'adult',
         speechText: s.speechText ?? null,
       });
       rig.setSelected(s.id === selectedId);
@@ -3196,6 +3242,7 @@ export class HearthvaleEngine {
       const social =
         s.action === 'socializing' ||
         s.action === 'trading' ||
+        s.action === 'gifting' ||
         s.action === 'arguing' ||
         s.action === 'heckling' ||
         s.action === 'voting';
@@ -3213,6 +3260,24 @@ export class HearthvaleEngine {
         rig.leftArm.rotation.x = -0.35;
         rig.rightArm.rotation.x = -0.35;
         rig.head.rotation.set(0.32, 0, 0);
+      } else if (s.action === 'celebrating') {
+        const groove = this.simTime * 6.2 + s.x * 1.1;
+        rig.bodyPivot.position.y = Math.abs(Math.sin(groove)) * 0.09;
+        rig.bodyPivot.rotation.set(0.06, Math.sin(groove * 0.5) * 0.22, Math.cos(groove * 0.5) * 0.08);
+        rig.leftLeg.rotation.x = Math.sin(groove) * 0.16;
+        rig.rightLeg.rotation.x = -Math.sin(groove) * 0.16;
+        rig.leftArm.rotation.x = -0.85 + Math.sin(groove * 2) * 0.18;
+        rig.rightArm.rotation.x = -1.05 + Math.cos(groove * 3) * 0.34;
+        rig.head.rotation.set(Math.sin(groove) * 0.14, Math.cos(groove * 0.5) * 0.2, 0);
+      } else if (s.action === 'stealing' && !moving) {
+        const sneak = Math.sin(this.simTime * 5.0 + s.z);
+        rig.bodyPivot.position.y = -0.14;
+        rig.bodyPivot.rotation.set(0.32, sneak * 0.12, 0);
+        rig.leftLeg.rotation.x = -0.3;
+        rig.rightLeg.rotation.x = 0.25;
+        rig.leftArm.rotation.x = -0.75 + sneak * 0.25;
+        rig.rightArm.rotation.x = -0.85 - sneak * 0.25;
+        rig.head.rotation.set(-0.15, Math.sin(this.simTime * 3.8 + s.x) * 0.45, 0);
       } else if (s.action === 'dancing') {
         const beat = this.simTime * 8.6 + s.x * 1.7;
         const bounce = Math.abs(Math.sin(beat));
@@ -3230,8 +3295,11 @@ export class HearthvaleEngine {
         const stride = Math.sin(s.walkCycle);
         const limp = (s.traits ?? []).includes('one_legged');
         const wildRun = s.action === 'streaking';
-        rig.bodyPivot.position.y = Math.abs(Math.cos(s.walkCycle)) * (wildRun ? 0.14 : limp ? 0.11 : 0.08);
-        rig.bodyPivot.rotation.x = wildRun ? 0.14 : 0.08;
+        const sneaky = s.action === 'stealing';
+        rig.bodyPivot.position.y = sneaky
+          ? -0.1 + Math.abs(Math.cos(s.walkCycle)) * 0.04
+          : Math.abs(Math.cos(s.walkCycle)) * (wildRun ? 0.14 : limp ? 0.11 : 0.08);
+        rig.bodyPivot.rotation.x = sneaky ? 0.26 : wildRun ? 0.14 : 0.08;
         rig.bodyPivot.rotation.y = 0;
         rig.bodyPivot.rotation.z = wildRun
           ? Math.sin(s.walkCycle) * 0.12
@@ -3261,14 +3329,15 @@ export class HearthvaleEngine {
         rig.head.rotation.set(0.12, 0, 0);
       } else if (social) {
         const fierce = s.action === 'arguing' || s.action === 'heckling';
+        const giftOffer = s.action === 'gifting';
         const speed = fierce ? 11.2 : 5.2;
         const nod = Math.sin(this.simTime * speed + s.x);
         rig.bodyPivot.position.y = Math.abs(nod) * (fierce ? 0.07 : 0.03);
-        rig.bodyPivot.rotation.set(fierce ? 0.08 : 0, 0, 0);
+        rig.bodyPivot.rotation.set(fierce ? 0.08 : giftOffer ? 0.12 : 0, 0, 0);
         rig.leftLeg.rotation.x = 0;
         rig.rightLeg.rotation.x = 0;
-        rig.leftArm.rotation.x = fierce ? -1.05 + nod * 0.6 : -0.45 + nod * 0.28;
-        rig.rightArm.rotation.x = fierce ? -1.2 - nod * 0.65 : -0.55 - nod * 0.32;
+        rig.leftArm.rotation.x = giftOffer ? -0.95 : fierce ? -1.05 + nod * 0.6 : -0.45 + nod * 0.28;
+        rig.rightArm.rotation.x = giftOffer ? -0.95 : fierce ? -1.2 - nod * 0.65 : -0.55 - nod * 0.32;
         rig.head.rotation.x = nod * 0.18;
         rig.head.rotation.y = Math.sin(this.simTime * 2.1 + s.z) * 0.22;
       } else if (s.action === 'slacking') {
@@ -3318,13 +3387,34 @@ export class HearthvaleEngine {
       entry.rig.root.rotation.y = entry.facing;
 
       const moving = w.state === 'wandering' || w.state === 'fleeing' || w.state === 'stalking';
-      const gaitFreq = w.state === 'fleeing' ? 14 : w.kind === 'rabbit' ? 11 : 7;
+      const gaitFreq =
+        w.state === 'fleeing'
+          ? 14
+          : w.kind === 'rabbit'
+            ? 11
+            : w.kind === 'bear'
+              ? 4.6
+              : w.kind === 'wanderer'
+                ? 5.8
+                : 7;
       const phase = this.simTime * gaitFreq + w.x * 1.3;
 
       if (moving) {
         if (w.kind === 'rabbit') {
           entry.rig.bodyPivot.position.y = Math.abs(Math.sin(phase)) * 0.22;
           entry.rig.bodyPivot.rotation.x = Math.cos(phase) * 0.14;
+        } else if (w.kind === 'bear') {
+          entry.rig.bodyPivot.position.y = Math.abs(Math.sin(phase)) * 0.08;
+          entry.rig.bodyPivot.rotation.z = Math.sin(phase) * 0.05;
+          entry.rig.legs.forEach((leg, idx) => {
+            leg.rotation.x = Math.sin(phase + (idx % 2 === 0 ? 0 : Math.PI)) * 0.42;
+          });
+        } else if (w.kind === 'wanderer') {
+          entry.rig.bodyPivot.position.y = Math.abs(Math.sin(phase)) * 0.07;
+          entry.rig.bodyPivot.rotation.z = 0;
+          entry.rig.legs.forEach((leg, idx) => {
+            leg.rotation.x = Math.sin(phase + (idx % 2 === 0 ? 0 : Math.PI)) * 0.5;
+          });
         } else {
           entry.rig.bodyPivot.position.y = Math.abs(Math.sin(phase)) * 0.06;
           entry.rig.legs.forEach((leg, idx) => {
@@ -3334,12 +3424,16 @@ export class HearthvaleEngine {
         entry.rig.head.rotation.x = 0;
       } else {
         entry.rig.bodyPivot.position.y = 0;
-        entry.rig.bodyPivot.rotation.x = 0;
+        entry.rig.bodyPivot.rotation.set(0, 0, 0);
         entry.rig.legs.forEach((leg) => {
           leg.rotation.x = 0;
         });
         entry.rig.head.rotation.x =
-          w.kind === 'deer' ? 0.35 + Math.sin(this.simTime * 2.2 + w.z) * 0.12 : 0.08;
+          w.kind === 'deer'
+            ? 0.35 + Math.sin(this.simTime * 2.2 + w.z) * 0.12
+            : w.kind === 'wanderer'
+              ? Math.sin(this.simTime * 1.4 + w.x) * 0.1
+              : 0.08;
       }
       if (entry.rig.tail) {
         entry.rig.tail.rotation.y = Math.sin(this.simTime * 4.5 + w.x) * 0.25;
@@ -3557,15 +3651,37 @@ export class HearthvaleEngine {
 
     const targetS = this.activeSurvivor;
     if (this.followSurvivor && targetS && targetS.alive) {
-      const gy = groundHeightAt(targetS.x, targetS.z);
-      _vec3b.set(targetS.x, gy + 1.2, targetS.z);
-      const prevTargetX = this.controls.target.x;
-      const prevTargetZ = this.controls.target.z;
-      this.controls.target.x = THREE.MathUtils.damp(this.controls.target.x, _vec3b.x, 5, dt);
-      this.controls.target.y = THREE.MathUtils.damp(this.controls.target.y, _vec3b.y, 5, dt);
-      this.controls.target.z = THREE.MathUtils.damp(this.controls.target.z, _vec3b.z, 5, dt);
-      this.camera.position.x += this.controls.target.x - prevTargetX;
-      this.camera.position.z += this.controls.target.z - prevTargetZ;
+      const rigEntry = this.survivorRigs.get(targetS.id);
+      const sx = rigEntry ? rigEntry.vx : targetS.x;
+      const sz = rigEntry ? rigEntry.vz : targetS.z;
+      const facing = rigEntry ? rigEntry.facing : targetS.facing;
+      const gy = groundHeightAt(sx, sz);
+
+      if (this.followCamMode === 'shoulder') {
+        // Close over-the-shoulder Follow-Cam gliding behind the settler's view
+        const lookX = sx + Math.sin(facing) * 2.4;
+        const lookZ = sz + Math.cos(facing) * 2.4;
+        const desiredCamX = sx - Math.sin(facing) * 7.8 + Math.cos(facing) * 1.4;
+        const desiredCamZ = sz - Math.cos(facing) * 7.8 - Math.sin(facing) * 1.4;
+        const desiredCamY = Math.max(gy + 4.4, groundHeightAt(desiredCamX, desiredCamZ) + 3.2);
+
+        this.controls.target.x = THREE.MathUtils.damp(this.controls.target.x, lookX, 5.5, dt);
+        this.controls.target.y = THREE.MathUtils.damp(this.controls.target.y, gy + 1.45, 5.5, dt);
+        this.controls.target.z = THREE.MathUtils.damp(this.controls.target.z, lookZ, 5.5, dt);
+
+        this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, desiredCamX, 3.8, dt);
+        this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, desiredCamY, 3.8, dt);
+        this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, desiredCamZ, 3.8, dt);
+      } else {
+        _vec3b.set(sx, gy + 1.2, sz);
+        const prevTargetX = this.controls.target.x;
+        const prevTargetZ = this.controls.target.z;
+        this.controls.target.x = THREE.MathUtils.damp(this.controls.target.x, _vec3b.x, 5, dt);
+        this.controls.target.y = THREE.MathUtils.damp(this.controls.target.y, _vec3b.y, 5, dt);
+        this.controls.target.z = THREE.MathUtils.damp(this.controls.target.z, _vec3b.z, 5, dt);
+        this.camera.position.x += this.controls.target.x - prevTargetX;
+        this.camera.position.z += this.controls.target.z - prevTargetZ;
+      }
     }
 
     // Keep camera pan inside the scenic valley rim
@@ -3823,6 +3939,8 @@ export class HearthvaleEngine {
       deer: { name: 'Valley Stag', role: 'Wild Prey', loot: 'Yields 5 Food · 2 Hide' },
       rabbit: { name: 'Meadow Rabbit', role: 'Small Game', loot: 'Yields 3 Food · 1 Hide' },
       wolf: { name: 'Grey Wolf', role: 'Wild Predator', loot: 'Prowls near camp · Yields 2 Food · 2 Hide' },
+      bear: { name: 'Mountain Grizzly', role: 'Apex Wildlife', loot: 'Roams cliffside passes · Fearsome predator' },
+      wanderer: { name: 'Traveling Merchant', role: 'Valley Peddler', loot: 'Wanders the river fords sharing news & stories' },
     };
     const meta = labels[w.kind];
     this.inspected = {
@@ -3926,6 +4044,8 @@ export class HearthvaleEngine {
     this.onHudUpdate({
       phase: this.phase,
       day: this.day,
+      season: this.season || getSeasonFromDay(this.day),
+      activeWorldEvent: this.activeWorldEvent,
       timeOfDay: this.timeOfDay,
       timeString: this.formatClock(),
       dayPhaseLabel: this.getDayPhaseLabel(),
@@ -3950,6 +4070,7 @@ export class HearthvaleEngine {
       placementMode: this.placementMode,
       zoneNotice: this.zoneNotice,
       followSurvivor: this.followSurvivor,
+      followCamMode: this.followCamMode,
       muted: this.sound.isMuted(),
       selectedSurvivorId: s?.id ?? '',
       leaderId: leaderObj?.id ?? null,
@@ -3959,6 +4080,7 @@ export class HearthvaleEngine {
         name: res.name,
         nickname: res.nickname,
         alive: res.alive,
+        lifeStage: res.lifeStage ?? 'adult',
         tunicColor: res.tunicColor,
         appearance: res.appearance,
         ownerUid: res.ownerUid,
@@ -3966,6 +4088,7 @@ export class HearthvaleEngine {
         partnerName: res.partnerName,
         actionLabel: res.actionLabel,
         householdId: res.householdId,
+        factionName: res.factionName || undefined,
         traits: res.traits ?? [],
         job: res.job ?? 'unassigned',
         isLeader: Boolean(res.isLeader),
@@ -3977,12 +4100,15 @@ export class HearthvaleEngine {
             name: s.name,
             nickname: s.nickname,
             startAge: s.startAge,
+            lifeStage: s.lifeStage ?? 'adult',
+            parentNames: s.parentNames ?? undefined,
             childhood: s.childhood,
             adulthood: s.adulthood,
             generation: s.generation,
             tunicColor: s.tunicColor,
             appearance: s.appearance,
             householdId: s.householdId,
+            factionName: s.factionName || undefined,
             partnerName: s.partnerName,
             ownerUid: s.ownerUid,
             ownerName: s.ownerName,
@@ -3998,6 +4124,7 @@ export class HearthvaleEngine {
               s.aiDirective && s.aiDirective.expiresAtMs > Date.now()
                 ? s.aiDirective.reason
                 : null,
+            pendingWhisper: s.pendingWhisper ?? null,
             memories: Array.isArray(s.memories) ? s.memories : [],
             opinions: this.buildOpinionsForHud(s),
             traits: s.traits ?? [],
@@ -4119,6 +4246,12 @@ export class HearthvaleEngine {
     if (gear.length > 0) {
       details.push(`Crafted Gear: ${gear.join(', ')}`);
     }
+    if (s.parentNames) {
+      details.push(`Parents: ${s.parentNames[0]} & ${s.parentNames[1]}`);
+    }
+    if (s.factionName) {
+      details.push(`Camp: ${s.factionName}`);
+    }
     if (s.partnerName) {
       details.push(`Partner: ${s.partnerName} (Shared Homestead)`);
     }
@@ -4128,7 +4261,7 @@ export class HearthvaleEngine {
     this.inspected = {
       kind: 'survivor',
       id: s.id,
-      title: `${s.name}${s.isLeader ? ' (Leader)' : ''} · Gen ${s.generation}`,
+      title: `${s.name}${s.lifeStage === 'child' ? ' (Child)' : s.isLeader ? ' (Leader)' : ''} · Gen ${s.generation}`,
       subtitle: `${s.stageName} · ${s.actionLabel}`,
       details,
     };

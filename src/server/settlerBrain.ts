@@ -5,6 +5,7 @@ import {
   TRAIT_CATALOG,
   type BrainFocus,
   type BrainStatus,
+  type SeasonType,
   type SurvivorState,
   type WeatherType,
   type WorldStructure,
@@ -28,10 +29,20 @@ const VALID_FOCUSES = new Set<BrainFocus>([
   'dress',
   'heckle',
   'slack_off',
+  'celebrate',
+  'gift',
+  'steal',
+  'breakaway',
 ]);
+
+// Conservative token cost estimator (USD per 1M tokens) for Admin telemetry display
+const EST_INPUT_USD_PER_M = 0.15;
+const EST_OUTPUT_USD_PER_M = 0.6;
 
 export interface BrainWorldSnapshot {
   day: number;
+  season?: SeasonType;
+  activeEventTitle?: string | null;
   timeStr: string;
   dayPhaseLabel: string;
   weather: WeatherType;
@@ -91,18 +102,34 @@ function describeTraits(s: SurvivorState): string {
 
 function describePersonaHeader(s: SurvivorState): string {
   const nick = s.nickname ? ` "${s.nickname}"` : '';
-  const age = s.startAge ? `${s.startAge}yo` : 'adult';
-  const bg = [s.childhood, s.adulthood].filter(Boolean).join(' -> ');
-  const role = s.isLeader ? 'Elected Leader' : JOB_LABELS[s.job ?? 'unassigned'];
-  return `${s.name}${nick} (${age}, ${bg || 'valley settler'}, role: ${role})`;
+  const isChild = s.lifeStage === 'child';
+  const age = isChild ? 'young child' : s.startAge ? `${s.startAge}yo` : 'adult';
+  const bg = isChild
+    ? s.parentNames
+      ? `child of ${s.parentNames[0]} & ${s.parentNames[1]}`
+      : 'valley child'
+    : [s.childhood, s.adulthood].filter(Boolean).join(' -> ');
+  const role = isChild
+    ? 'Child'
+    : s.isLeader
+      ? 'Elected Leader'
+      : JOB_LABELS[s.job ?? 'unassigned'];
+  const faction = s.factionName ? `, camp: ${s.factionName}` : '';
+  return `${s.name}${nick} (${age}, ${bg || 'valley settler'}, role: ${role}${faction})`;
 }
 
 export class SettlerBrainService {
   private ai: GoogleGenAI | null = null;
   private enabled = false;
   private active = false;
+  private paused = false;
+  private intervalSec = 42;
   private lastError: string | null = null;
   private totalThoughts = 0;
+  private callsToday = 0;
+  private callsTodayKey = new Date().toISOString().slice(0, 10);
+  private totalInputTokens = 0;
+  private totalOutputTokens = 0;
   private backoffUntilMs = 0;
 
   constructor() {
@@ -122,20 +149,60 @@ export class SettlerBrainService {
   }
 
   public isEnabled(): boolean {
-    return this.enabled && this.ai !== null;
+    return this.enabled && this.ai !== null && !this.paused;
   }
 
   public isReadyNow(nowMs = Date.now()): boolean {
     return this.isEnabled() && nowMs >= this.backoffUntilMs;
   }
 
+  public getIntervalMs(): number {
+    return this.intervalSec * 1000;
+  }
+
+  public setAdminConfig(opts: { paused?: boolean; intervalSec?: number }) {
+    if (typeof opts.paused === 'boolean') {
+      this.paused = opts.paused;
+      if (this.paused) {
+        this.active = false;
+      }
+    }
+    if (typeof opts.intervalSec === 'number' && Number.isFinite(opts.intervalSec)) {
+      this.intervalSec = Math.max(15, Math.min(300, Math.round(opts.intervalSec)));
+    }
+  }
+
+  private recordUsage(usage?: { promptTokenCount?: number; candidatesTokenCount?: number }) {
+    const todayKey = new Date().toISOString().slice(0, 10);
+    if (todayKey !== this.callsTodayKey) {
+      this.callsTodayKey = todayKey;
+      this.callsToday = 0;
+    }
+    this.callsToday += 1;
+    const inTok = typeof usage?.promptTokenCount === 'number' ? usage.promptTokenCount : 750;
+    const outTok = typeof usage?.candidatesTokenCount === 'number' ? usage.candidatesTokenCount : 140;
+    this.totalInputTokens += Math.max(0, inTok);
+    this.totalOutputTokens += Math.max(0, outTok);
+  }
+
   public getStatus(): BrainStatus {
+    const todayKey = new Date().toISOString().slice(0, 10);
+    const callsToday = todayKey === this.callsTodayKey ? this.callsToday : 0;
+    const estimatedCostUsd =
+      (this.totalInputTokens / 1_000_000) * EST_INPUT_USD_PER_M +
+      (this.totalOutputTokens / 1_000_000) * EST_OUTPUT_USD_PER_M;
     return {
       enabled: this.enabled,
-      active: this.active,
+      active: this.active && !this.paused,
       model: SETTLER_BRAIN_MODEL,
-      lastError: this.lastError,
+      lastError: this.paused ? 'AI reflections paused by administrator.' : this.lastError,
       totalThoughts: this.totalThoughts,
+      callsToday,
+      totalInputTokens: this.totalInputTokens,
+      totalOutputTokens: this.totalOutputTokens,
+      estimatedCostUsd: Math.round(estimatedCostUsd * 10000) / 10000,
+      intervalSec: this.intervalSec,
+      paused: this.paused,
     };
   }
 
@@ -222,12 +289,18 @@ export class SettlerBrainService {
     const isBlind = (settler.traits ?? []).includes('blind');
     const isOneLegged = (settler.traits ?? []).includes('one_legged');
     const isFrail = (settler.traits ?? []).includes('frail');
+    const isChild = settler.lifeStage === 'child';
     const anyoneElseStreaking = peers.some((p) => p.isStreaking);
 
     const physicalNotes: string[] = [];
+    if (isChild) {
+      physicalNotes.push(
+        'YOU ARE A CHILD growing up in Hearthvale Valley: Be playful, curious, stay near family or explore meadows, pick berries, play music by the campfire, and chat—do NOT chop timber, mine, hunt, streak, or found breakaway camps.'
+      );
+    }
     if (isBlind) {
       physicalNotes.push(
-        'YOU ARE BLIND: You CANNOT chop down trees, hunt wildlife, or build outdoor houses. Lean into workbench crafting by touch, tending the hearth, talking, advising, dancing, foraging nearby, or roaming by sound.'
+        'YOU ARE BLIND: You CANNOT chop down trees, hunt wildlife, or build outdoor houses. Lean into workbench crafting by touch, tending the hearth, talking, advising, music/celebrating, foraging nearby, or roaming by sound.'
       );
     }
     if (isOneLegged) {
@@ -237,20 +310,24 @@ export class SettlerBrainService {
     }
     if (isFrail) {
       physicalNotes.push(
-        'YOU ARE FRAIL: Avoid heavy mining or brawling wolves; favor foraging, crafting, socializing, warm hearths, or gentle roaming.'
+        'YOU ARE FRAIL: Avoid heavy mining or brawling wolves/bears; favor foraging, crafting, socializing, warm hearths, or gentle roaming.'
       );
     }
 
+    const whisperSection = settler.pendingWhisper
+      ? `\nSUDDEN GUT FEELING / INTUITION THAT JUST CROSSED YOUR MIND:\n"${settler.pendingWhisper}"\n(React naturally as your own inner instinct — you can act on it, question it, or twist it to fit your personality, without ever breaking character!)\n`
+      : '';
+
     const prompt = `You ARE the living, autonomous mind of a settler in Hearthvale Valley.
 THERE IS ONLY ONE RULE HERE: LIVE.
-You are NOT a chore-bot following a rigid building checklist, and you NEVER imitate what everyone else is doing. Live according to YOUR actual stats, skills, physical abilities, personality, grudges, curiosity, friendships, romance, and desire to roam or grow a family.
+You are NOT a chore-bot following a rigid building checklist, and you NEVER imitate what everyone else is doing. Live according to YOUR actual stats, skills, physical abilities, personality, grudges, curiosity, friendships, romance, family, and desire to roam or found your own camp.
 
 IDENTITY:
 - Who you are: ${describePersonaHeader(settler)}
 - Traits: ${describeTraits(settler)}
-${physicalNotes.length > 0 ? `- Physical reality: ${physicalNotes.join(' ')}\n` : ''}- Current personality sketch: ${settler.personalitySummary}
+${physicalNotes.length > 0 ? `- Physical reality: ${physicalNotes.join(' ')}\n` : ''}${settler.parentNames ? `- Parents: ${settler.parentNames[0]} and ${settler.parentNames[1]}\n` : ''}- Current personality sketch: ${settler.personalitySummary}
 - Current personal goal: ${settler.personalGoal}
-- Partner: ${settler.partnerName ? `${settler.partnerName} (romantic partner — you care about building a life & family together)` : 'Single (open to friendship, rivalry, or romance)'}
+- Partner: ${settler.partnerName ? `${settler.partnerName} (romantic partner — you care about building a life & family together)` : isChild ? 'Too young for romance' : 'Single (open to friendship, rivalry, or romance)'}
 - Clothing state: ${clothingStatus}
 - Skills (1-10): Foraging ${Math.floor(settler.skills.foraging)}, Woodcutting ${Math.floor(settler.skills.woodcutting)}, Mining ${Math.floor(settler.skills.masonry)}, Building ${Math.floor(settler.skills.architecture)}
 - Gear: ${settler.toolTier >= 2 ? 'Iron Tools' : settler.toolTier === 1 ? 'Stone Tools' : 'Bare hands'}${settler.hasSpear ? ', Spear' : ''}${settler.hasFurCloak ? ', Fur Cloak' : ''}${settler.hasMobilityAid ? ', Mobility Aid' : ''}
@@ -258,9 +335,9 @@ ${physicalNotes.length > 0 ? `- Physical reality: ${physicalNotes.join(' ')}\n` 
 - Inventory: ${settler.inventory.wood} wood, ${settler.inventory.stone} stone, ${settler.inventory.ore} ore, ${settler.inventory.food} food, ${settler.inventory.hide} hide
 
 WORLD NOW:
-- Day ${world.day}, ${world.timeStr} (${world.dayPhaseLabel}), ${world.weather}, ${world.temperatureC}°C
-- Tribe camp (${world.tribeLabel || 'Your Camp'}) structures: ${builtSummary}
-
+- Day ${world.day} (${(world.season || 'spring').toUpperCase()}), ${world.timeStr} (${world.dayPhaseLabel}), ${world.weather}, ${world.temperatureC}°C${world.activeEventTitle ? `\n- Valley Event: ${world.activeEventTitle}` : ''}
+- Camp (${settler.factionName || world.tribeLabel || 'Your Camp'}) structures: ${builtSummary}
+${whisperSection}
 OTHER SETTLERS RIGHT NOW (react to them as an individual, NEVER copycat!):
 ${peerLines}
 
@@ -268,21 +345,25 @@ YOUR RECENT MEMORIES:
 ${recentMemories}
 
 Choose your NEXT focus based on YOUR skills, stats, mood, and free will:
-- explore: free-roam the valley, wander meadows & ridges, enjoy life on your own terms
-- socialize: seek out a specific settler to chat, bond, flirt, grow a family, or trade (set targetPersonName!)
-- forage: pick wild berries or tend/harvest garden crops (great for green thumbs & caretakers)
-- craft: carve tools, spears, cloaks, or mobility aids at a workbench (ideal for skilled hands, blind or one-legged artisans)
-- build: stake out or build a structure YOU personally feel like building (ONLY if you have building skill/interest or genuinely need shelter — NEVER if blind!)
-- chop: fell timber for campfires & carpentry (NEVER if blind!)
-- mine: quarry stone or dig deep in a Mine Pit for ore (great for miners/high masonry; avoid if blind or frail)
-- hunt: track deer/rabbits for meat & hides (great for hunters/sharp-eyed; NEVER if blind or frail)
+- explore: free-roam cliffsides, scenic overlooks, cross river fords, or wander meadows on your own terms
+- socialize: seek out a specific settler to chat, bond, flirt, grow a family, or visit (set targetPersonName!)
+- celebrate: gather by a lit campfire to play lute music, tell stories from your memories, and lift camp spirits (awesome at dusk/night or during festivals!)
+- gift: generously share food, wood, or ore with a friend, partner, or child (set targetPersonName!)
+- steal: sneak up to a rival you dislike (or if desperate for food) and pilfer supplies — risky if caught! (set targetPersonName!)
+- breakaway: if you deeply resent your camp or leader and crave independence, pack up and move to an open clearing to found your own splinter faction! (adults only)
+- forage: pick wild berries or tend/harvest garden crops
+- craft: carve tools, spears, cloaks, or mobility aids at a workbench
+- build: stake out or build a structure YOU personally feel like building (NEVER if blind or a child!)
+- chop: fell timber for campfires & carpentry (NEVER if blind or a child!)
+- mine: quarry stone or dig deep in a Mine Pit for ore (avoid if blind, frail, or child)
+- hunt: track deer/rabbits/wolves for meat & hides (NEVER if blind, frail, or child)
 - stoke_fire: refuel or tend the campfire hearth
 - rest: warm up, sleep, or take a breather
 - slack_off: refuse chores, lean back, daydream, and enjoy doing nothing
-- dance: spontaneously dance to celebrate, cheer up camp, or blow off steam
-- heckle: march up to someone who annoys you and be genuinely snarky, rude, or petty to their face (set targetPersonName! Funny & spicy, no slurs)
-- streak: VERY RARE eccentric impulse to strip naked and dash around wild — ONLY choose this in warm weather when feeling genuinely rebellious/ecstatic AND ${anyoneElseStreaking ? 'DO NOT choose streak right now because someone else is ALREADY streaking (never copycat!)' : 'only rarely (<5% of thoughts)'}
-- dress: put your clothes back on if you are currently streaking naked (strongly prefer this if you have been naked for a while or it feels chilly)
+- dance: spontaneously dance to celebrate or blow off steam
+- heckle: march up to someone who annoys you and roast them to their face (set targetPersonName! Funny & spicy, no slurs)
+- streak: VERY RARE eccentric solo impulse in warm weather (NEVER if child, and ${anyoneElseStreaking ? 'DO NOT choose streak right now because someone else is ALREADY streaking!' : 'only rarely (<4% of thoughts)'})
+- dress: put your clothes back on if currently streaking naked
 
 Respond ONLY with JSON matching the schema. Make your thought and optional speech vivid, human, funny, and unmistakably driven by YOUR stats, traits, and memories.`;
 
@@ -314,12 +395,17 @@ Respond ONLY with JSON matching the schema. Make your thought and optional speec
                   'dress',
                   'heckle',
                   'slack_off',
+                  'celebrate',
+                  'gift',
+                  'steal',
+                  'breakaway',
                 ],
                 description: 'Next distinct focus or wild whim for this settler.',
               },
               targetPersonName: {
                 type: Type.STRING,
-                description: 'First name of peer to seek out when focus is socialize or heckle, else empty string.',
+                description:
+                  'First name of peer to seek out when focus is socialize, heckle, gift, or steal, else empty string.',
               },
               thought: {
                 type: Type.STRING,
@@ -360,6 +446,7 @@ Respond ONLY with JSON matching the schema. Make your thought and optional speec
         },
       });
 
+      this.recordUsage(response.usageMetadata);
       const text = response.text;
       if (!text) return null;
       const parsed = JSON.parse(text) as Record<string, unknown>;
@@ -507,6 +594,7 @@ Rules:
         },
       });
 
+      this.recordUsage(response.usageMetadata);
       const text = response.text;
       if (!text) return null;
       const parsed = JSON.parse(text) as Record<string, unknown>;

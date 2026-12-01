@@ -73,6 +73,9 @@ interface HudOverlayProps {
   onReincarnate: () => void;
   onCloseInspect: () => void;
   onRequestThought: (survivorId: string) => void;
+  onWhisper: (survivorId: string, message: string) => void;
+  isAdminUser?: boolean;
+  onOpenAdmin?: () => void;
   onRefreshLocation: () => Promise<{ ok: boolean; message: string } | undefined>;
   onSearchLocation: (city: string) => Promise<{ ok: boolean; message: string } | undefined>;
   onToggleLocationLock: (locked: boolean) => void;
@@ -94,6 +97,17 @@ const FOCUS_LABELS: Record<BrainFocus, string> = {
   dress: 'Getting Dressed',
   heckle: 'Heckling',
   slack_off: 'Slacking Off',
+  celebrate: 'Celebrating',
+  gift: 'Sharing Gift',
+  steal: 'Sneaking',
+  breakaway: 'Breaking Away',
+};
+
+const SEASON_STYLE: Record<string, { label: string; color: string }> = {
+  spring: { label: 'Spring', color: 'text-[#8ee0a2]' },
+  summer: { label: 'Summer', color: 'text-[#f2d07b]' },
+  autumn: { label: 'Autumn', color: 'text-[#e89e64]' },
+  winter: { label: 'Winter', color: 'text-[#9bd8f5]' },
 };
 
 const TOOL_ITEMS: {
@@ -159,11 +173,16 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
   onReincarnate,
   onCloseInspect,
   onRequestThought,
+  onWhisper,
+  isAdminUser = false,
+  onOpenAdmin,
 }) => {
   const [showChronicle, setShowChronicle] = useState(false);
   const [showMind, setShowMind] = useState(false);
   const [mobileStatusExpanded, setMobileStatusExpanded] = useState(false);
   const [thinkingCooldown, setThinkingCooldown] = useState(false);
+  const [whisperDraft, setWhisperDraft] = useState('');
+  const [whisperSent, setWhisperSent] = useState(false);
 
   const handleReflectNow = () => {
     if (!hud.survivor || thinkingCooldown) return;
@@ -171,6 +190,19 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
     setThinkingCooldown(true);
     window.setTimeout(() => setThinkingCooldown(false), 8000);
   };
+
+  const handleSendWhisper = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!hud.survivor || !hud.survivor.alive) return;
+    const clean = whisperDraft.trim();
+    if (clean.length < 2) return;
+    onWhisper(hud.survivor.id, clean);
+    setWhisperDraft('');
+    setWhisperSent(true);
+    window.setTimeout(() => setWhisperSent(false), 5000);
+  };
+
+  const seasonMeta = SEASON_STYLE[hud.season || 'spring'] ?? SEASON_STYLE.spring;
 
   const weatherLabel =
     hud.weather === 'clear'
@@ -314,7 +346,9 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5 font-mono tabular-nums text-[11px] text-[#a8a599] shrink-0">
-              <span>{hud.speed === 0 ? 'Paused' : 'Live 1:1'}</span>
+              <span className={seasonMeta.color}>{seasonMeta.label}</span>
+              <span aria-hidden="true">·</span>
+              <span>{hud.speed === 0 ? 'Paused' : '1:1'}</span>
               <span aria-hidden="true">·</span>
               <span>Day {hud.day}</span>
             </div>
@@ -398,7 +432,11 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                   )}
                   <span className="text-xs text-[#9c998d]" aria-hidden="true">·</span>
                   <span className="text-xs text-[#e5b869] whitespace-nowrap">
-                    {s.isLeader ? 'Elected Leader' : JOB_LABELS[s.job ?? 'unassigned']}
+                    {s.lifeStage === 'child'
+                      ? 'Child'
+                      : s.isLeader
+                        ? 'Elected Leader'
+                        : JOB_LABELS[s.job ?? 'unassigned']}
                   </span>
                   <span className="text-xs text-[#9c998d]" aria-hidden="true">·</span>
                   <span className="text-xs text-[#d6d2c6] truncate">{s.actionLabel}</span>
@@ -462,9 +500,17 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                 </div>
               )}
 
-              {/* Partner / Rivals / Leader / Player-Owner subtle metadata row */}
-              {(s.partnerName || s.rivalsCount > 0 || s.ownerName || (hud.leaderName && !s.isLeader)) && (
+              {/* Family / Partner / Faction / Rivals / Leader / Player-Owner subtle metadata row */}
+              {(s.parentNames || s.factionName || s.partnerName || s.rivalsCount > 0 || s.ownerName || (hud.leaderName && !s.isLeader)) && (
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[#b9b6aa] mb-1">
+                  {s.parentNames && (
+                    <span className="text-[#ebd083]">
+                      Parents: {s.parentNames[0]} &amp; {s.parentNames[1]}
+                    </span>
+                  )}
+                  {s.factionName && (
+                    <span className="text-[#f5b971] truncate">Camp: {s.factionName}</span>
+                  )}
                   {s.partnerName && (
                     <span className="flex items-center gap-1 text-[#efb3c8]">
                       <Heart className="w-3 h-3 shrink-0" />
@@ -594,6 +640,16 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
         </div>
       )}
 
+      {hud.placementMode === 'none' && !hud.zoneNotice && hud.activeWorldEvent && (
+        <div className="pointer-events-none hidden sm:flex fixed top-4 left-1/2 -translate-x-1/2 z-20 items-center gap-2 rounded-xl bg-[#161b18]/94 border border-[#e5a94c]/35 px-3.5 py-1.5 text-xs text-[#f4e2b8]">
+          <Sparkles className="w-3.5 h-3.5 text-[#e5a94c] shrink-0" />
+          <span className="font-medium">{hud.activeWorldEvent.title}</span>
+          <span className="text-[#a9a69a] hidden md:inline">
+            · {hud.activeWorldEvent.description}
+          </span>
+        </div>
+      )}
+
       {/* ====================================================================
           TOP-RIGHT COLLAPSIBLE VALLEY MAP RADAR (Compact, Zero Blur)
           ==================================================================== */}
@@ -684,6 +740,47 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                     </div>
                     <p className="text-[#9ee0b1] leading-snug">{s.personalGoal}</p>
                   </div>
+
+                  {/* Whisper a Thought — Anonymous Gut-Feeling Suggestion */}
+                  {s.alive && (
+                    <form onSubmit={handleSendWhisper} className="space-y-1.5 pt-1 border-t border-[#f3f1ea]/10">
+                      <label
+                        htmlFor="whisper-input"
+                        className="block text-[10px] uppercase tracking-wider text-[#e5b869]"
+                      >
+                        Whisper a Gut Feeling to {s.name}
+                      </label>
+                      <div className="flex gap-1.5">
+                        <input
+                          id="whisper-input"
+                          type="text"
+                          maxLength={140}
+                          value={whisperDraft}
+                          onChange={(e) => setWhisperDraft(e.target.value)}
+                          placeholder={`e.g. "Check the east cliff overlook" or "Bring Rowan a gift"`}
+                          className="flex-1 min-h-[34px] rounded-lg bg-[#0e1210] border border-[#f3f1ea]/15 px-2.5 text-xs text-[#f7f4ec] placeholder:text-[#78756b] focus:outline-none focus:border-[#e5a94c]"
+                        />
+                        <button
+                          type="submit"
+                          disabled={whisperDraft.trim().length < 2}
+                          className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                            whisperDraft.trim().length >= 2
+                              ? 'bg-[#e5a94c] hover:bg-[#eeb863] text-[#151410] cursor-pointer'
+                              : 'bg-[#232a26] text-[#7a776e] cursor-not-allowed'
+                          }`}
+                        >
+                          Whisper
+                        </button>
+                      </div>
+                      {(whisperSent || s.pendingWhisper) && (
+                        <p className="text-[11px] text-[#9ee0b1]">
+                          {s.pendingWhisper
+                            ? `Whisper lingering in mind: “${s.pendingWhisper}”`
+                            : 'Gut feeling whispered — waiting for their next thought.'}
+                        </p>
+                      )}
+                    </form>
+                  )}
 
                   <div>
                     <div className="text-[10px] uppercase tracking-wider text-[#9c998d] mb-1">
@@ -962,15 +1059,28 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
             <button
               type="button"
               onClick={onToggleFollow}
-              title="Follow Survivor (F)"
-              aria-label="Follow survivor"
-              className={`min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center p-2 rounded-lg transition-colors cursor-pointer ${
+              title={
+                !hud.followSurvivor
+                  ? 'Follow Settler — Orbit Cam (F)'
+                  : hud.followCamMode === 'shoulder'
+                    ? 'Shoulder Follow-Cam Active — Click to stop (F)'
+                    : 'Orbit Follow-Cam Active — Click for Shoulder Cam (F)'
+              }
+              aria-label="Follow survivor camera"
+              className={`min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center gap-1 px-2 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                 hud.followSurvivor
-                  ? 'bg-[#e5a94c] text-[#151410]'
+                  ? hud.followCamMode === 'shoulder'
+                    ? 'bg-[#2f7d55] text-white'
+                    : 'bg-[#e5a94c] text-[#151410]'
                   : 'text-[#c9c5b8] hover:bg-[#f3f1ea]/10 hover:text-white'
               }`}
             >
-              <Crosshair className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+              <Crosshair className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+              {hud.followSurvivor && (
+                <span className="hidden sm:inline">
+                  {hud.followCamMode === 'shoulder' ? 'Shoulder' : 'Follow'}
+                </span>
+              )}
             </button>
 
             <button
@@ -1024,6 +1134,18 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
             >
               {hud.muted ? <VolumeX className="w-4 h-4 sm:w-3.5 sm:h-3.5" /> : <Volume2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />}
             </button>
+
+            {isAdminUser && onOpenAdmin && (
+              <button
+                type="button"
+                onClick={onOpenAdmin}
+                title="Admin Console"
+                aria-label="Open admin console"
+                className="min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center p-2 rounded-lg text-[#e5a94c] hover:bg-[#e5a94c]/15 transition-colors cursor-pointer"
+              >
+                <Shield className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+              </button>
+            )}
           </div>
         </div>
       </div>

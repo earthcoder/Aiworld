@@ -5,18 +5,22 @@ import {
   isNearFord,
   isWalkable,
   PLAYABLE_RADIUS,
+  SCENIC_OVERLOOKS,
   segmentCrossesWater,
+  VALLEY_ZONES,
 } from './terrainMath';
 import {
   formatDurationCompact,
   JOB_LABELS,
   STRUCTURE_BLUEPRINTS,
   TRAIT_CATALOG,
+  type ActiveWorldEvent,
   type AIJobRole,
   type BrainDirective,
   type ChronicleEntry,
   type HairStyle,
   type HatStyle,
+  type SeasonType,
   type SettlerAppearance,
   type SettlerMemory,
   type SquadMemberDraft,
@@ -397,6 +401,10 @@ export interface CreateSurvivorOptions {
   appearance?: Partial<SettlerAppearance>;
   startingSkills?: Partial<SurvivorSkills>;
   householdId?: string;
+  factionName?: string;
+  lifeStage?: 'child' | 'adult';
+  parentIds?: [string, string];
+  parentNames?: [string, string];
   ownerUid?: string | null;
   ownerName?: string | null;
   traits?: TraitId[];
@@ -405,6 +413,8 @@ export interface CreateSurvivorOptions {
 
 export interface AIWorldContext {
   day: number;
+  season?: SeasonType;
+  activeWorldEvent?: ActiveWorldEvent | null;
   timeOfDay: number; // 0..1
   temperatureC: number;
   weather: WeatherType;
@@ -426,7 +436,17 @@ export interface AIWorldContext {
   onSocialEncounter?: (
     a: SurvivorState,
     b: SurvivorState,
-    kind: 'chat' | 'trade' | 'partner' | 'child' | 'argue' | 'vote'
+    kind:
+      | 'chat'
+      | 'trade'
+      | 'partner'
+      | 'child'
+      | 'argue'
+      | 'vote'
+      | 'celebrate'
+      | 'steal'
+      | 'gift'
+      | 'breakaway'
   ) => void;
   onWelcomeFamilyMember?: (
     parentA: SurvivorState,
@@ -434,6 +454,7 @@ export interface AIWorldContext {
     x: number,
     z: number
   ) => void;
+  onBreakawayCamp?: (settler: SurvivorState, reason: string) => void;
   nextId: (prefix: string) => string;
 }
 
@@ -451,6 +472,7 @@ export function createInitialSurvivor(
       : opts.tunicColor || RESIDENT_TUNIC_PALETTE[(generation - 1) % RESIDENT_TUNIC_PALETTE.length];
   const appearance = sanitizeAppearance(opts.appearance, tunicColor);
   const householdId = opts.householdId || `hh_${id}`;
+  const lifeStage: 'child' | 'adult' = opts.lifeStage === 'child' ? 'child' : 'adult';
   const traits =
     Array.isArray(opts.traits) && opts.traits.length > 0
       ? opts.traits.filter((t) => Boolean(TRAIT_CATALOG[t])).slice(0, 3)
@@ -462,13 +484,23 @@ export function createInitialSurvivor(
     id,
     name,
     nickname: opts.nickname ? opts.nickname.slice(0, 18) : undefined,
-    startAge: typeof opts.startAge === 'number' ? Math.max(18, Math.min(75, Math.round(opts.startAge))) : 28,
+    startAge:
+      lifeStage === 'child'
+        ? 6
+        : typeof opts.startAge === 'number'
+          ? Math.max(18, Math.min(75, Math.round(opts.startAge)))
+          : 28,
     childhood: opts.childhood ? opts.childhood.slice(0, 36) : undefined,
     adulthood: opts.adulthood ? opts.adulthood.slice(0, 36) : undefined,
     generation,
     tunicColor: appearance.tunicColor,
     appearance,
     householdId,
+    factionName: opts.factionName,
+    lifeStage,
+    parentIds: opts.parentIds,
+    parentNames: opts.parentNames,
+    pendingWhisper: null,
     homeX: x,
     homeZ: z,
     ownerUid: opts.ownerUid ?? null,
@@ -576,6 +608,17 @@ export function normalizeSurvivorState(raw: Partial<SurvivorState>, fallbackIdx 
     tunicColor: appearance.tunicColor,
     appearance,
     householdId: raw.householdId || base.householdId,
+    factionName: typeof raw.factionName === 'string' ? raw.factionName.slice(0, 36) : undefined,
+    lifeStage: raw.lifeStage === 'child' ? 'child' : 'adult',
+    parentIds:
+      Array.isArray(raw.parentIds) && raw.parentIds.length === 2
+        ? [String(raw.parentIds[0]), String(raw.parentIds[1])]
+        : undefined,
+    parentNames:
+      Array.isArray(raw.parentNames) && raw.parentNames.length === 2
+        ? [String(raw.parentNames[0]), String(raw.parentNames[1])]
+        : undefined,
+    pendingWhisper: typeof raw.pendingWhisper === 'string' ? raw.pendingWhisper.slice(0, 140) : null,
     homeX: typeof raw.homeX === 'number' ? raw.homeX : base.x,
     homeZ: typeof raw.homeZ === 'number' ? raw.homeZ : base.z,
     ownerUid: raw.ownerUid ?? null,
@@ -773,6 +816,14 @@ function pickNextStructureToBuild(
   return candidates[candidates.length - 1].kind;
 }
 
+function settlerAngleHash(id: string): number {
+  let hash = 0;
+  for (let i = 0; i < id.length; i++) {
+    hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
+  }
+  return ((hash % 360) * Math.PI) / 180;
+}
+
 /** Deterministic per-settler approach spot around a structure's perimeter so settlers never stack. */
 function structureApproachPoint(
   s: SurvivorState,
@@ -781,11 +832,7 @@ function structureApproachPoint(
 ): { x: number; z: number } {
   const bp = STRUCTURE_BLUEPRINTS[st.kind];
   const radius = Math.max(1.25, bp.radius + extraPad);
-  let hash = 0;
-  for (let i = 0; i < s.id.length; i++) {
-    hash = (hash * 31 + s.id.charCodeAt(i)) >>> 0;
-  }
-  const baseAngle = ((hash % 360) * Math.PI) / 180;
+  const baseAngle = settlerAngleHash(s.id);
   for (let attempt = 0; attempt < 8; attempt++) {
     const a = baseAngle + attempt * (Math.PI / 4);
     const px = st.x + Math.cos(a) * radius;
@@ -797,15 +844,59 @@ function structureApproachPoint(
   return { x: st.x, z: st.z };
 }
 
-/** Pick a dry, walkable free-roam destination on the same side of water where possible. */
+/** Deterministic per-settler stand spot around a tree/rock/bush so harvesters don't stack. */
+function resourceApproachPoint(
+  s: SurvivorState,
+  r: WorldResource,
+  radius = 1.25
+): { x: number; z: number } {
+  const baseAngle = settlerAngleHash(s.id);
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const a = baseAngle + attempt * (Math.PI / 4);
+    const px = r.x + Math.cos(a) * radius;
+    const pz = r.z + Math.sin(a) * radius;
+    if (isWalkable(px, pz)) {
+      return { x: px, z: pz };
+    }
+  }
+  return { x: r.x, z: r.z };
+}
+
+/** Finds a walkable rescue spot offset by each settler's own angle so rescued settlers never land on one pixel. */
+function findSpreadWalkableSpot(
+  s: SurvivorState,
+  startX: number,
+  startZ: number,
+  maxRadius = 14
+): { x: number; z: number } {
+  const base = findNearestWalkableSpot(startX, startZ, maxRadius);
+  const baseAngle = settlerAngleHash(s.id);
+  for (const r of [1.8, 3.0, 1.0]) {
+    for (let i = 0; i < 8; i++) {
+      const a = baseAngle + i * (Math.PI / 4);
+      const cx = base.x + Math.cos(a) * r;
+      const cz = base.z + Math.sin(a) * r;
+      if (isWalkable(cx, cz)) {
+        return { x: Math.round(cx * 100) / 100, z: Math.round(cz * 100) / 100 };
+      }
+    }
+  }
+  return base;
+}
+
+/** Pick a dry, walkable, uncrowded free-roam destination on the same side of water where possible. */
 function pickDryFreeRoamPoint(
   s: SurvivorState,
   anchorX: number,
   anchorZ: number,
   minRadius: number,
-  maxRadius: number
+  maxRadius: number,
+  allSurvivors?: SurvivorState[]
 ): { x: number; z: number } | null {
-  for (let i = 0; i < 16; i++) {
+  let bestSpot: { x: number; z: number } | null = null;
+  let bestCrowdScore = -Infinity;
+
+  for (let i = 0; i < 20; i++) {
     const a = Math.random() * Math.PI * 2;
     const r = minRadius + Math.random() * (maxRadius - minRadius);
     const wx = anchorX + Math.cos(a) * r;
@@ -815,13 +906,30 @@ function pickDryFreeRoamPoint(
       isWalkable(wx, wz) &&
       !segmentCrossesWater(s.x, s.z, wx, wz)
     ) {
-      return { x: wx, z: wz };
+      let minPeerDist = 18;
+      if (allSurvivors) {
+        for (const o of allSurvivors) {
+          if (o.id === s.id || !o.alive) continue;
+          const d = dist2D(wx, wz, o.x, o.z);
+          if (d < minPeerDist) minPeerDist = d;
+        }
+      }
+      // Prefer open dry spots at least 5+ units from any crowd
+      if (minPeerDist >= 6.0) {
+        return { x: wx, z: wz };
+      }
+      if (minPeerDist > bestCrowdScore) {
+        bestCrowdScore = minPeerDist;
+        bestSpot = { x: wx, z: wz };
+      }
     }
   }
+  if (bestSpot) return bestSpot;
+
   // Fallback: shorter local stroll near current position
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 12; i++) {
     const a = Math.random() * Math.PI * 2;
-    const r = 3 + Math.random() * 8;
+    const r = 4 + Math.random() * 10;
     const wx = s.x + Math.cos(a) * r;
     const wz = s.z + Math.sin(a) * r;
     if (
@@ -899,7 +1007,8 @@ function findBestHome(structures: WorldStructure[]): WorldStructure | null {
 function findNearestResource(
   survivor: SurvivorState,
   resources: WorldResource[],
-  predicate: (r: WorldResource) => boolean
+  predicate: (r: WorldResource) => boolean,
+  allSurvivors?: SurvivorState[]
 ): WorldResource | null {
   let best: WorldResource | null = null;
   let bestScore = Infinity;
@@ -908,7 +1017,15 @@ function findNearestResource(
     const d = dist2D(survivor.x, survivor.z, r.x, r.z);
     // Strongly prefer resources on the same dry side of the river so settlers don't run into water
     const waterPenalty = d < 36 && segmentCrossesWater(survivor.x, survivor.z, r.x, r.z) ? 34 : 0;
-    const score = d + waterPenalty;
+    // Spread settlers across different trees/bushes/rocks instead of all crowding onto one resource
+    let crowdPenalty = 0;
+    if (allSurvivors) {
+      for (const o of allSurvivors) {
+        if (o.id === survivor.id || !o.alive) continue;
+        if (o.targetEntityId === r.id) crowdPenalty += 18;
+      }
+    }
+    const score = d + waterPenalty + crowdPenalty;
     if (score < bestScore) {
       bestScore = score;
       best = r;
@@ -1055,9 +1172,16 @@ function resolveSocialEncounter(a: SurvivorState, b: SurvivorState, ctx: AIWorld
     }
   }
 
-  // 1. Fall in Love & Form a Family!
+  // 1. Fall in Love & Form a Family! (adults only)
   const loveThreshold = hasTrait(a, 'romantic') || hasTrait(b, 'romantic') ? 50 : 64;
-  if (curRelAB >= loveThreshold && curRelBA >= loveThreshold - 8 && !a.partnerId && !b.partnerId) {
+  if (
+    a.lifeStage !== 'child' &&
+    b.lifeStage !== 'child' &&
+    curRelAB >= loveThreshold &&
+    curRelBA >= loveThreshold - 8 &&
+    !a.partnerId &&
+    !b.partnerId
+  ) {
     a.partnerId = b.id;
     a.partnerName = b.name;
     b.partnerId = a.id;
@@ -1325,7 +1449,7 @@ export function runValleyElection(
   addChronicle: (text: string, tone?: ChronicleEntry['tone']) => void,
   onVoteFx?: (x: number, z: number) => void
 ): SurvivorState | null {
-  const alive = survivors.filter((s) => s.alive);
+  const alive = survivors.filter((s) => s.alive && s.lifeStage !== 'child');
   if (alive.length < 3) return null;
 
   const votes = new Map<string, number>();
@@ -1472,6 +1596,42 @@ export function stepWildlifeAI(
         animal.targetZ = nearestHuman.z;
         animal.stateTimer = 6;
       }
+    } else if (animal.kind === 'bear') {
+      // Grizzly bears are territorial near ridges & woods, shy from roaring campfires
+      const nearLitFire = litFires.find((f) => dist2D(animal.x, animal.z, f.x, f.z) < 9.5);
+      if (nearLitFire) {
+        const dx = animal.x - nearLitFire.x || 1;
+        const dz = animal.z - nearLitFire.z || 1;
+        const len = Math.hypot(dx, dz) || 1;
+        animal.state = 'fleeing';
+        animal.targetX = animal.x + (dx / len) * 12;
+        animal.targetZ = animal.z + (dz / len) * 12;
+        animal.stateTimer = 11;
+      } else if (
+        nearestHuman &&
+        nearestHumanDist < 9.5 &&
+        nearestHumanDist > 2.6 &&
+        animal.state !== 'fleeing'
+      ) {
+        animal.state = 'stalking';
+        animal.targetX = nearestHuman.x;
+        animal.targetZ = nearestHuman.z;
+        animal.stateTimer = 5;
+      }
+    } else if (animal.kind === 'wanderer') {
+      // Friendly Traveling Merchant strolls calmly between valley clearings & shares goods with passersby
+      if (nearestHuman && nearestHumanDist < 3.6 && animal.state !== 'grazing') {
+        animal.state = 'grazing';
+        animal.stateTimer = 10;
+        if (nearestHuman.socialCooldown <= 0 && !isOfflineCatchup) {
+          nearestHuman.inventory.food += 2;
+          nearestHuman.inventory.ore += 1;
+          nearestHuman.needs.mood = Math.min(100, nearestHuman.needs.mood + 12);
+          nearestHuman.socialCooldown = 180;
+          setSpeech(nearestHuman, 'Traded stories & provisions with the Traveler!', 14);
+          nearestHuman.thought = 'Met a mysterious Traveling Merchant who gifted provisions and ore!';
+        }
+      }
     }
 
     const dist = dist2D(animal.x, animal.z, animal.targetX, animal.targetZ);
@@ -1485,11 +1645,19 @@ export function stepWildlifeAI(
             ? animal.state === 'fleeing'
               ? 4.9
               : 1.85
-            : animal.state === 'stalking'
-              ? 2.8
-              : animal.state === 'fleeing'
-                ? 4.4
-                : 2.1;
+            : animal.kind === 'bear'
+              ? animal.state === 'stalking'
+                ? 2.45
+                : animal.state === 'fleeing'
+                  ? 3.8
+                  : 1.45
+              : animal.kind === 'wanderer'
+                ? 1.95
+                : animal.state === 'stalking'
+                  ? 2.8
+                  : animal.state === 'fleeing'
+                    ? 4.4
+                    : 2.1;
 
       const step = Math.min(dist, speed * simDt);
       const dx = (animal.targetX - animal.x) / dist;
@@ -1512,14 +1680,31 @@ export function stepWildlifeAI(
     } else {
       animal.stateTimer -= simDt;
       if (animal.stateTimer <= 0) {
-        if (Math.random() < 0.45 && animal.kind !== 'wolf') {
+        if (Math.random() < 0.45 && animal.kind !== 'wolf' && animal.kind !== 'wanderer') {
           animal.state = 'grazing';
           animal.stateTimer = 8 + Math.random() * 14;
+        } else if (animal.kind === 'wanderer') {
+          // Wanderer visits valley zones & scenic overlooks calmly
+          const zone = VALLEY_ZONES[Math.floor(Math.random() * VALLEY_ZONES.length)];
+          const spot = findNearestWalkableSpot(
+            zone.x + (Math.random() - 0.5) * 6,
+            zone.z + (Math.random() - 0.5) * 6,
+            8
+          );
+          animal.state = 'wandering';
+          animal.targetX = spot.x;
+          animal.targetZ = spot.z;
+          animal.stateTimer = 16 + Math.random() * 14;
         } else {
-          // Pick a fresh roaming point in the meadows/woods
+          // Pick a fresh roaming point in the meadows/woods/ridges
           for (let attempt = 0; attempt < 8; attempt++) {
             const a = Math.random() * Math.PI * 2;
-            const r = animal.kind === 'wolf' ? 14 + Math.random() * 12 : 6 + Math.random() * 19;
+            const r =
+              animal.kind === 'bear'
+                ? 28 + Math.random() * 24
+                : animal.kind === 'wolf'
+                  ? 14 + Math.random() * 22
+                  : 6 + Math.random() * 28;
             const wx = Math.cos(a) * r;
             const wz = Math.sin(a) * r;
             if (isWalkable(wx, wz) && Math.hypot(wx, wz) < PLAYABLE_RADIUS - 2) {
@@ -1580,6 +1765,73 @@ function resetNavTracker(s: SurvivorState) {
   }
 }
 
+/**
+ * Hard post-movement personal-space solver called after all settlers step.
+ * Mathematically guarantees living settlers never merge into a single pile or bump inside each other.
+ */
+export function separateCrowdedSettlers(survivors: SurvivorState[], isOfflineCatchup = false): void {
+  if (isOfflineCatchup) return;
+  const alive = survivors.filter((s) => s.alive);
+  if (alive.length < 2) return;
+
+  const tryNudgeDry = (s: SurvivorState, ux: number, uz: number, dist: number): boolean => {
+    const nx = s.x + ux * dist;
+    const nz = s.z + uz * dist;
+    if (isWalkable(nx, nz)) {
+      s.x = nx;
+      s.z = nz;
+      return true;
+    }
+    // Try rotating around the clock to stay on dry ground without deadlocking against riverbanks
+    const baseA = Math.atan2(uz, ux);
+    for (const off of [0.85, -0.85, 1.65, -1.65, 2.4, -2.4, Math.PI]) {
+      const a = baseA + off;
+      const cx = s.x + Math.cos(a) * dist;
+      const cz = s.z + Math.sin(a) * dist;
+      if (isWalkable(cx, cz)) {
+        s.x = cx;
+        s.z = cz;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = 0; i < alive.length; i++) {
+      const a = alive[i];
+      for (let j = i + 1; j < alive.length; j++) {
+        const b = alive[j];
+        const bothSleeping = a.action === 'sleeping' && b.action === 'sleeping';
+        const onFord = isNearFord(a.x, a.z) || isNearFord(b.x, b.z);
+        const minSpace = bothSleeping ? 0.92 : onFord ? 0.98 : 1.48;
+
+        const dx = b.x - a.x;
+        const dz = b.z - a.z;
+        const d = Math.hypot(dx, dz);
+        if (d >= minSpace) continue;
+
+        let ux: number;
+        let uz: number;
+        if (d < 0.04) {
+          const angle = settlerAngleHash(`${a.id}:${b.id}`);
+          ux = Math.cos(angle);
+          uz = Math.sin(angle);
+        } else {
+          ux = dx / d;
+          uz = dz / d;
+        }
+
+        const overlap = minSpace - d;
+        // Resolve strongly so walking inward can never crush two settlers together
+        const pushEach = Math.min(0.55, overlap * 0.56);
+        tryNudgeDry(a, -ux, -uz, pushEach);
+        tryNudgeDry(b, ux, uz, pushEach);
+      }
+    }
+  }
+}
+
 export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldContext) {
   const s = ctx.survivor;
   if (!s.alive) return;
@@ -1597,76 +1849,48 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     }
   }
 
+  // Multi-Generational Aging: Children grow smoothly into young adults after 1.5 valley days!
+  if (s.lifeStage === 'child' && s.ageDays >= 1.5) {
+    s.lifeStage = 'adult';
+    s.startAge = 18;
+    s.needs.mood = Math.min(100, s.needs.mood + 20);
+    s.thought = 'I have grown up in Hearthvale! Ready to carve my own path in the valley.';
+    setSpeech(s, 'All grown up — ready for my own adventure!', 15);
+    pushSettlerMemory(s, {
+      day: ctx.day,
+      timeStr: formatClockFromTimeOfDay(ctx.timeOfDay),
+      summary: 'Came of age in Hearthvale Valley as a full-grown adult.',
+      sentiment: 'positive',
+    });
+    ctx.addChronicle(
+      `${s.name}${s.parentNames ? ` (child of ${s.parentNames[0]} & ${s.parentNames[1]})` : ''} came of age as a young adult!`,
+      'milestone'
+    );
+  }
+
+  const isChild = s.lifeStage === 'child';
   const isBlind = hasTrait(s, 'blind');
   const isOneLegged = hasTrait(s, 'one_legged');
   const isFrail = hasTrait(s, 'frail');
-  const canChopTrees = !isBlind;
-  const canConstructOutdoors = !isBlind;
-  const canMineHeavy = !isBlind && !isFrail;
+  const canChopTrees = !isBlind && !isChild;
+  const canConstructOutdoors = !isBlind && !isChild;
+  const canMineHeavy = !isBlind && !isFrail && !isChild;
   const toolSpeedBonus = s.toolTier >= 2 ? 1.5 : s.toolTier === 1 ? 1.25 : 1.0;
 
-  // Water rescue guard: if a settler somehow ended up in Crystal River or Southwater Lake, step onto dry bank immediately
-  if (!ctx.isOfflineCatchup && isInWater(s.x, s.z, 0.16) && !isNearFord(s.x, s.z)) {
-    const dry = findNearestWalkableSpot(s.x, s.z, 12);
+  // Universal dry-ground rescue guard:
+  // If a settler is EVER on unwalkable ground (river water, wet shoreline dead-zone, or steep rim slope),
+  // immediately step them onto a spread-out dry spot so they can never freeze on a bank!
+  if (!ctx.isOfflineCatchup && !isWalkable(s.x, s.z)) {
+    const dry = findSpreadWalkableSpot(s, s.x, s.z, 14);
     s.x = dry.x;
     s.z = dry.z;
-    if (isInWater(s.targetX, s.targetZ, 0.2)) {
+    if (!isWalkable(s.targetX, s.targetZ)) {
       s.targetX = dry.x;
       s.targetZ = dry.z;
       s.action = 'idle';
-      s.decisionCooldown = 0.5;
+      s.targetEntityId = null;
+      s.decisionCooldown = 0.4;
       resetNavTracker(s);
-    }
-  }
-
-  // Smooth personal-space separation so settlers never stack inside or stand on top of each other
-  if (!ctx.isOfflineCatchup && s.action !== 'sleeping') {
-    let pushX = 0;
-    let pushZ = 0;
-    // Allow tighter shoulder-to-shoulder passing on stone river fords so crowds never jam a crossing
-    const minPersonalSpace = isNearFord(s.x, s.z) ? 0.86 : 1.18;
-    for (const other of ctx.allSurvivors) {
-      if (other.id === s.id || !other.alive || other.action === 'sleeping') continue;
-      const dx = s.x - other.x;
-      const dz = s.z - other.z;
-      const d = Math.hypot(dx, dz);
-      if (d < minPersonalSpace) {
-        if (d < 0.02) {
-          // Deterministic tie-breaker when overlapping exact coordinates
-          const angle = s.id < other.id ? 0.6 : Math.PI + 0.6;
-          pushX += Math.cos(angle) * 0.65;
-          pushZ += Math.sin(angle) * 0.65;
-        } else {
-          const strength = (minPersonalSpace - d) / minPersonalSpace;
-          pushX += (dx / d) * strength;
-          pushZ += (dz / d) * strength;
-        }
-      }
-    }
-    const pushMag = Math.hypot(pushX, pushZ);
-    if (pushMag > 0.01) {
-      const nudge = Math.min(0.4, Math.max(0.06, pushMag) * Math.min(0.32, visualDt * 2.5));
-      const ux = pushX / pushMag;
-      const uz = pushZ / pushMag;
-      const nx = s.x + ux * nudge;
-      const nz = s.z + uz * nudge;
-      if (isWalkable(nx, nz)) {
-        s.x = nx;
-        s.z = nz;
-      } else {
-        // Slide sideways along narrow corridors instead of stalling against a riverbank
-        const sx1 = s.x - uz * nudge;
-        const sz1 = s.z + ux * nudge;
-        const sx2 = s.x + uz * nudge;
-        const sz2 = s.z - ux * nudge;
-        if (isWalkable(sx1, sz1)) {
-          s.x = sx1;
-          s.z = sz1;
-        } else if (isWalkable(sx2, sz2)) {
-          s.x = sx2;
-          s.z = sz2;
-        }
-      }
     }
   }
 
@@ -1886,34 +2110,54 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     s.action !== 'fleeing' &&
     s.action !== 'hunting'
   ) {
-    const nearWolf = ctx.wildlife.find(
-      (w) => w.alive && w.kind === 'wolf' && dist2D(s.x, s.z, w.x, w.z) < 7.0
+    const nearThreat = ctx.wildlife.find(
+      (w) =>
+        w.alive &&
+        (w.kind === 'wolf' || w.kind === 'bear') &&
+        dist2D(s.x, s.z, w.x, w.z) < (w.kind === 'bear' ? 8.2 : 7.0)
     );
-    if (nearWolf) {
+    if (nearThreat) {
       const canFight =
+        !isChild &&
         !isBlind &&
         !isFrail &&
-        (s.hasSpear ||
-          s.job === 'hunter' ||
-          hasTrait(s, 'hot_headed') ||
-          hasTrait(s, 'sharp_eyed'));
+        (nearThreat.kind === 'bear'
+          ? s.hasSpear && (s.job === 'hunter' || hasTrait(s, 'hot_headed') || hasTrait(s, 'sharp_eyed'))
+          : s.hasSpear ||
+            s.job === 'hunter' ||
+            hasTrait(s, 'hot_headed') ||
+            hasTrait(s, 'sharp_eyed'));
       if (canFight) {
         s.action = 'hunting';
-        s.actionLabel = 'Fending off wolf';
-        s.thought = 'A grey wolf is prowling too close—driving it off!';
-        setSpeech(s, s.hasSpear ? 'Back off, wolf!' : 'Get out of camp!', 10);
-        s.targetEntityId = nearWolf.id;
-        s.targetX = nearWolf.x;
-        s.targetZ = nearWolf.z;
-        s.actionTimer = 4.5;
+        s.actionLabel = nearThreat.kind === 'bear' ? 'Braving grizzly bear' : 'Fending off wolf';
+        s.thought =
+          nearThreat.kind === 'bear'
+            ? 'A massive bear near camp! Standing firm with my spear!'
+            : 'A grey wolf is prowling too close—driving it off!';
+        setSpeech(
+          s,
+          nearThreat.kind === 'bear'
+            ? 'Back off, bear!'
+            : s.hasSpear
+              ? 'Back off, wolf!'
+              : 'Get out of camp!',
+          10
+        );
+        s.targetEntityId = nearThreat.id;
+        s.targetX = nearThreat.x;
+        s.targetZ = nearThreat.z;
+        s.actionTimer = 5.5;
       } else {
         const safeTarget = activeCampfire || bestHome;
-        const fx = safeTarget ? safeTarget.x : s.x + (s.x - nearWolf.x) * 1.6;
-        const fz = safeTarget ? safeTarget.z : s.z + (s.z - nearWolf.z) * 1.6;
+        const fx = safeTarget ? safeTarget.x : s.x + (s.x - nearThreat.x) * 1.6;
+        const fz = safeTarget ? safeTarget.z : s.z + (s.z - nearThreat.z) * 1.6;
         s.action = 'fleeing';
-        s.actionLabel = 'Fleeing wolf';
-        s.thought = 'A wolf! Getting back to the campfire and shelter!';
-        setSpeech(s, 'Wolf! Watch out!', 9);
+        s.actionLabel = nearThreat.kind === 'bear' ? 'Fleeing bear' : 'Fleeing wolf';
+        s.thought =
+          nearThreat.kind === 'bear'
+            ? 'A grizzly bear! Running straight for the campfire!'
+            : 'A wolf! Getting back to the campfire and shelter!';
+        setSpeech(s, nearThreat.kind === 'bear' ? 'BEAR! Get to the fire!' : 'Wolf! Watch out!', 9);
         s.targetEntityId = null;
         s.targetX = isWalkable(fx, fz) ? fx : s.homeX;
         s.targetZ = isWalkable(fx, fz) ? fz : s.homeZ;
@@ -1950,9 +2194,15 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       ) {
         continue;
       }
-      if (dist2D(s.x, s.z, other.x, other.z) < 3.2) {
-        resolveSocialEncounter(s, other, ctx);
-        return;
+      if (dist2D(s.x, s.z, other.x, other.z) < 2.1) {
+        // Don't magnet-freeze everyone passing in a crowd; trigger naturally and occasionally
+        const crowdAround = ctx.allSurvivors.filter(
+          (p) => p.alive && p.id !== s.id && p.id !== other.id && dist2D(s.x, s.z, p.x, p.z) < 3.6
+        ).length;
+        if (crowdAround === 0 && Math.random() < Math.min(0.35, visualDt * 0.45)) {
+          resolveSocialEncounter(s, other, ctx);
+          return;
+        }
       }
     }
   }
@@ -2085,6 +2335,175 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     }
   }
 
+  // Track moving peer while walking over to gift resources
+  if (s.action === 'gifting' && s.targetEntityId) {
+    const peer = ctx.allSurvivors.find((o) => o.id === s.targetEntityId && o.alive);
+    if (peer) {
+      s.targetX = peer.x;
+      s.targetZ = peer.z;
+      if (dist2D(s.x, s.z, peer.x, peer.z) < 2.9) {
+        s.targetEntityId = null;
+        s.facing = Math.atan2(peer.x - s.x, peer.z - s.z);
+        peer.facing = Math.atan2(s.x - peer.x, s.z - peer.z);
+        const giftItem: 'food' | 'wood' | 'stone' | 'ore' | null =
+          s.inventory.food >= 2
+            ? 'food'
+            : s.inventory.ore >= 1
+              ? 'ore'
+              : s.inventory.wood >= 2
+                ? 'wood'
+                : s.inventory.stone >= 2
+                  ? 'stone'
+                  : null;
+        if (giftItem) {
+          const qty = Math.min(2, s.inventory[giftItem]);
+          s.inventory[giftItem] -= qty;
+          peer.inventory[giftItem] += qty;
+          s.relationships[peer.id] = Math.min(100, (s.relationships[peer.id] ?? 0) + 16);
+          peer.relationships[s.id] = Math.min(100, (peer.relationships[s.id] ?? 0) + 20);
+          s.needs.mood = Math.min(100, s.needs.mood + 10);
+          peer.needs.mood = Math.min(100, peer.needs.mood + 12);
+          s.needs.social = Math.min(100, s.needs.social + 20);
+          peer.needs.social = Math.min(100, peer.needs.social + 20);
+          s.socialCooldown = 200;
+          setSpeech(s, `Brought you ${qty} ${giftItem}, ${peer.name}!`, 14);
+          setSpeech(peer, `You're too kind, ${s.name}!`, 14);
+          s.thought = `Gifted ${qty} ${giftItem} to ${peer.name} — feels good looking out for each other.`;
+          peer.thought = `${s.name} brought me a generous gift of ${qty} ${giftItem}!`;
+          const timeStr = formatClockFromTimeOfDay(ctx.timeOfDay);
+          pushSettlerMemory(s, {
+            day: ctx.day,
+            timeStr,
+            withId: peer.id,
+            withName: peer.name,
+            summary: `Gifted ${qty} ${giftItem} to ${peer.name}.`,
+            sentiment: 'positive',
+          });
+          pushSettlerMemory(peer, {
+            day: ctx.day,
+            timeStr,
+            withId: s.id,
+            withName: s.name,
+            summary: `${s.name} surprised me with a gift of ${qty} ${giftItem}.`,
+            sentiment: 'positive',
+          });
+          ctx.addChronicle(`${s.name} gifted ${qty} ${giftItem} to ${peer.name}.`, 'blessing');
+          ctx.onSocialEncounter?.(s, peer, 'gift');
+        }
+        s.action = 'socializing';
+        s.actionLabel = `Gifting ${peer.name}`;
+        s.targetX = s.x;
+        s.targetZ = s.z;
+        s.actionTimer = 10;
+        return;
+      }
+    } else {
+      s.action = 'idle';
+      s.targetEntityId = null;
+      s.decisionCooldown = 0.4;
+    }
+  }
+
+  // Track moving rival while sneaking up to pilfer supplies
+  if (s.action === 'stealing' && s.targetEntityId) {
+    const victim = ctx.allSurvivors.find((o) => o.id === s.targetEntityId && o.alive);
+    if (victim) {
+      s.targetX = victim.x;
+      s.targetZ = victim.z;
+      if (dist2D(s.x, s.z, victim.x, victim.z) < 2.6) {
+        s.targetEntityId = null;
+        const lootItem: 'food' | 'ore' | 'wood' | 'stone' | null =
+          victim.inventory.food >= 1
+            ? 'food'
+            : victim.inventory.ore >= 1
+              ? 'ore'
+              : victim.inventory.wood >= 1
+                ? 'wood'
+                : victim.inventory.stone >= 1
+                  ? 'stone'
+                  : null;
+        const caughtChance = victim.action === 'sleeping' ? 0.22 : hasTrait(victim, 'sharp_eyed') ? 0.72 : 0.48;
+        const caught = Math.random() < caughtChance;
+        const timeStr = formatClockFromTimeOfDay(ctx.timeOfDay);
+
+        if (lootItem && !caught) {
+          const qty = Math.min(2, victim.inventory[lootItem]);
+          victim.inventory[lootItem] -= qty;
+          s.inventory[lootItem] += qty;
+          s.needs.mood = Math.min(100, s.needs.mood + 6);
+          s.socialCooldown = 220;
+          s.thought = `Snagged ${qty} ${lootItem} right out of ${victim.name}'s pack without getting caught!`;
+          setSpeech(s, `Finders keepers...`, 10);
+          pushSettlerMemory(s, {
+            day: ctx.day,
+            timeStr,
+            withId: victim.id,
+            withName: victim.name,
+            summary: `Quietly swiped ${qty} ${lootItem} from ${victim.name}.`,
+            sentiment: 'neutral',
+          });
+          ctx.addChronicle(
+            `${s.name} quietly pilfered ${qty} ${lootItem} from ${victim.name}'s stash!`,
+            'neutral'
+          );
+          ctx.onSocialEncounter?.(s, victim, 'steal');
+          s.action = 'idle';
+          s.decisionCooldown = 0.6;
+          return;
+        } else {
+          // Caught red-handed! Sparks camp drama & rivalry
+          s.relationships[victim.id] = Math.max(-100, (s.relationships[victim.id] ?? 0) - 18);
+          victim.relationships[s.id] = Math.max(-100, (victim.relationships[s.id] ?? 0) - 26);
+          victim.needs.mood = Math.max(5, victim.needs.mood - 12);
+          s.socialCooldown = 240;
+          victim.socialCooldown = 180;
+          setSpeech(victim, `HEY! Keep your hands off my pack, ${s.name}!`, 15);
+          setSpeech(s, `Relax, ${victim.name}, I was just borrowing it!`, 14);
+          s.thought = `Caught trying to swipe supplies from ${victim.name}!`;
+          victim.thought = `Caught ${s.name} red-handed digging through my belongings!`;
+          pushSettlerMemory(s, {
+            day: ctx.day,
+            timeStr,
+            withId: victim.id,
+            withName: victim.name,
+            summary: `Got caught trying to steal from ${victim.name}.`,
+            sentiment: 'negative',
+          });
+          pushSettlerMemory(victim, {
+            day: ctx.day,
+            timeStr,
+            withId: s.id,
+            withName: s.name,
+            summary: `Caught ${s.name} trying to steal from my pack!`,
+            sentiment: 'negative',
+          });
+          ctx.addChronicle(
+            `Camp Drama: ${victim.name} caught ${s.name} red-handed trying to steal supplies!`,
+            'danger'
+          );
+          s.action = 'arguing';
+          s.actionLabel = `Caught stealing by ${victim.name}`;
+          s.targetX = s.x;
+          s.targetZ = s.z;
+          s.actionTimer = 14;
+          if (victim.action !== 'sleeping' && victim.action !== 'fleeing') {
+            victim.action = 'arguing';
+            victim.actionLabel = `Confronting thief ${s.name}`;
+            victim.targetX = victim.x;
+            victim.targetZ = victim.z;
+            victim.actionTimer = 14;
+          }
+          ctx.onSocialEncounter?.(s, victim, 'steal');
+          return;
+        }
+      }
+    } else {
+      s.action = 'idle';
+      s.targetEntityId = null;
+      s.decisionCooldown = 0.4;
+    }
+  }
+
   // Track moving wildlife during hunting
   if (s.action === 'hunting' && s.targetEntityId && ctx.wildlife) {
     const prey = ctx.wildlife.find((w) => w.id === s.targetEntityId && w.alive);
@@ -2120,9 +2539,14 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
               ? 2.2
               : s.action === 'sleeping'
                 ? 1.5
-                : s.action === 'socializing' || s.action === 'heckling'
+                : s.action === 'socializing' ||
+                    s.action === 'heckling' ||
+                    s.action === 'gifting' ||
+                    s.action === 'stealing'
                   ? 2.5
-                  : 0.95;
+                  : s.action === 'celebrating'
+                    ? 2.6
+                    : 0.95;
 
   if (distToTarget > arrivalRadius) {
     // If destination is a raw point sitting in water/unwalkable terrain, snap it to nearest dry bank
@@ -2314,10 +2738,14 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
         }
       }
       if (!stepped) {
-        resetNavTracker(s);
-        s.decisionCooldown = 0.4;
-        s.action = 'idle';
-        s.targetEntityId = null;
+        // If somehow on unwalkable ground, step back to dry land; otherwise let stuckSec detour instead of freezing idle
+        if (!isWalkable(s.x, s.z)) {
+          const dry = findSpreadWalkableSpot(s, s.x, s.z, 12);
+          s.x = dry.x;
+          s.z = dry.z;
+        } else {
+          nav.stuckSec += 1.2;
+        }
       }
     }
 
@@ -2367,6 +2795,33 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     s.actionTimer -= simDt;
     if (s.actionTimer <= 0) {
       s.action = 'idle';
+      s.decisionCooldown = 0.6;
+    }
+    return;
+  }
+
+  if (s.action === 'celebrating') {
+    // Campfire stories, music & warm fellowship
+    s.toolVisual = settlerAngleHash(s.id) % 2 < 1 ? 'lute' : 'none';
+    s.needs.mood = Math.min(100, s.needs.mood + 0.12 * simDt);
+    s.needs.social = Math.min(100, s.needs.social + 0.1 * simDt);
+    s.needs.warmth = Math.min(100, s.needs.warmth + 0.18 * simDt);
+    s.workSwingPhase += visualDt * 5.2;
+    s.actionTimer -= simDt;
+    // Boost bonds gently with anyone else celebrating near the same hearth
+    if (!ctx.isOfflineCatchup && Math.random() < visualDt * 0.18) {
+      const nearby = ctx.allSurvivors.find(
+        (o) => o.id !== s.id && o.alive && dist2D(s.x, s.z, o.x, o.z) < 6.5
+      );
+      if (nearby) {
+        s.relationships[nearby.id] = Math.min(100, (s.relationships[nearby.id] ?? 0) + 2);
+        nearby.relationships[s.id] = Math.min(100, (nearby.relationships[s.id] ?? 0) + 2);
+      }
+    }
+    if (s.actionTimer <= 0) {
+      s.toolVisual = 'none';
+      s.action = 'idle';
+      s.targetEntityId = null;
       s.decisionCooldown = 0.6;
     }
     return;
@@ -2470,34 +2925,46 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       (s.job === 'hunter' ? 1.2 : 1.0);
     prey.hp -= huntPower * simDt;
 
-    // A cornered wolf can scratch an unarmed hunter
-    if (prey.kind === 'wolf' && !s.hasSpear && Math.random() < simDt * 0.45) {
-      s.needs.health = Math.max(12, s.needs.health - 5);
+    // A cornered wolf or grizzly bear can strike back
+    if (
+      (prey.kind === 'wolf' && !s.hasSpear && Math.random() < simDt * 0.45) ||
+      (prey.kind === 'bear' && Math.random() < simDt * 0.35)
+    ) {
+      s.needs.health = Math.max(12, s.needs.health - (prey.kind === 'bear' ? 9 : 5));
       s.hitFlash = 0.7;
     }
 
     if (prey.hp <= 0) {
       prey.alive = false;
       prey.hp = 0;
-      const meatYield = prey.kind === 'deer' ? 5 : prey.kind === 'rabbit' ? 3 : 2;
-      const hideYield = prey.kind === 'rabbit' ? 1 : 2;
+      const meatYield =
+        prey.kind === 'bear' ? 7 : prey.kind === 'deer' ? 5 : prey.kind === 'rabbit' ? 3 : 2;
+      const hideYield = prey.kind === 'bear' ? 4 : prey.kind === 'rabbit' ? 1 : 2;
       s.inventory.food += meatYield;
       s.inventory.hide += hideYield;
       s.skills.foraging += 0.22;
-      s.needs.mood = Math.min(100, s.needs.mood + 10);
+      s.needs.mood = Math.min(100, s.needs.mood + (prey.kind === 'bear' ? 18 : 10));
       const label =
-        prey.kind === 'deer' ? 'deer' : prey.kind === 'wolf' ? 'wolf' : 'wild rabbit';
+        prey.kind === 'bear'
+          ? 'grizzly bear'
+          : prey.kind === 'deer'
+            ? 'deer'
+            : prey.kind === 'wolf'
+              ? 'wolf'
+              : 'wild rabbit';
       s.thought = `Brought down a ${label} (+${meatYield} food, +${hideYield} hide).`;
       setSpeech(
         s,
-        prey.kind === 'wolf'
-          ? 'Drove off the wolf! Camp is safe.'
-          : `Fresh ${label} meat for the camp!`,
+        prey.kind === 'bear'
+          ? 'Brought down the valley bear! Feast tonight!'
+          : prey.kind === 'wolf'
+            ? 'Drove off the wolf! Camp is safe.'
+            : `Fresh ${label} meat for the camp!`,
         14
       );
       ctx.addChronicle(
         `${s.name} hunted a ${label} (+${meatYield} food, +${hideYield} hide).`,
-        prey.kind === 'wolf' ? 'milestone' : 'neutral'
+        prey.kind === 'wolf' || prey.kind === 'bear' ? 'milestone' : 'neutral'
       );
       s.action = 'idle';
       s.targetEntityId = null;
@@ -2905,7 +3372,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     s.actionTimer -= simDt;
     const fireUsable = Boolean(fire && fire.fuel > 5);
     if (
-      s.needs.warmth > 88 ||
+      s.needs.warmth > 80 ||
       s.actionTimer <= 0 ||
       !fire ||
       (!fireUsable && s.inventory.wood <= 0)
@@ -2938,7 +3405,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     s.actionTimer -= simDt;
     if (s.actionTimer <= 0) {
       s.action = 'idle';
-      s.decisionCooldown = 0.6;
+      s.decisionCooldown = 0.5;
     }
     return;
   }
@@ -2953,7 +3420,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     s.actionTimer -= simDt;
     if (s.actionTimer <= 0) {
       s.action = 'idle';
-      s.decisionCooldown = 0.5;
+      s.decisionCooldown = 0.4;
     }
     return;
   }
@@ -2963,7 +3430,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
   // =========================================================================
   s.decisionCooldown -= simDt;
   if (s.decisionCooldown > 0) return;
-  s.decisionCooldown = 1.2;
+  s.decisionCooldown = 0.65;
 
   // Priority 1: Critical Hunger
   if (s.needs.hunger < 55 || (s.inventory.food < 2 && s.needs.hunger < 78)) {
@@ -2977,28 +3444,41 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
           )
         : undefined);
     if (ripeGarden) {
+      const pt = structureApproachPoint(s, ripeGarden, 0.7);
       s.action = 'farming';
       s.actionLabel = 'Harvesting garden';
       s.thought = 'The garden crops are ripe and ready for harvest.';
       s.targetEntityId = ripeGarden.id;
-      s.targetX = ripeGarden.x;
-      s.targetZ = ripeGarden.z;
+      s.targetX = pt.x;
+      s.targetZ = pt.z;
       s.actionTimer = 42;
       return;
     }
-    const crate = findNearestResource(s, ctx.resources, (r) => r.kind === 'crate' && r.amount > 0);
+    const crate = findNearestResource(
+      s,
+      ctx.resources,
+      (r) => r.kind === 'crate' && r.amount > 0,
+      ctx.allSurvivors
+    );
     if (crate && (dist2D(s.x, s.z, crate.x, crate.z) < 22 || s.needs.hunger < 30)) {
+      const pt = resourceApproachPoint(s, crate, 1.15);
       s.action = 'gathering_crate';
       s.actionLabel = 'Opening supply crate';
       s.thought = 'A gift crate! Maybe there is food inside.';
       s.targetEntityId = crate.id;
-      s.targetX = crate.x;
-      s.targetZ = crate.z;
+      s.targetX = pt.x;
+      s.targetZ = pt.z;
       s.actionTimer = 20;
       return;
     }
-    const bush = findNearestResource(s, ctx.resources, (r) => r.kind === 'berries' && r.amount > 0);
+    const bush = findNearestResource(
+      s,
+      ctx.resources,
+      (r) => r.kind === 'berries' && r.amount > 0,
+      ctx.allSurvivors
+    );
     if (bush) {
+      const pt = resourceApproachPoint(s, bush, 1.25);
       s.action = 'foraging';
       s.actionLabel = 'Foraging wild berries';
       s.thought =
@@ -3006,9 +3486,9 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
           ? 'My stomach aches... I need berries fast!'
           : 'Foraging wild berries for the hours ahead.';
       s.targetEntityId = bush.id;
-      s.targetX = bush.x;
-      s.targetZ = bush.z;
-      s.actionTimer = 38;
+      s.targetX = pt.x;
+      s.targetZ = pt.z;
+      s.actionTimer = 34;
       return;
     }
   }
@@ -3016,7 +3496,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
   // Priority 2: Freezing / Warmth
   if (s.needs.warmth < 46) {
     if (activeCampfire) {
-      const pt = structureApproachPoint(s, activeCampfire, 0.9);
+      const pt = structureApproachPoint(s, activeCampfire, 1.15);
       s.action = 'warming';
       s.actionLabel = 'Warming by campfire';
       s.thought =
@@ -3028,34 +3508,36 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       s.targetEntityId = activeCampfire.id;
       s.targetX = pt.x;
       s.targetZ = pt.z;
-      s.actionTimer = 360;
+      s.actionTimer = 90;
       return;
     }
     if (householdCampfire) {
       if (s.inventory.wood > 0) {
-        const pt = structureApproachPoint(s, householdCampfire, 0.9);
+        const pt = structureApproachPoint(s, householdCampfire, 1.15);
         s.action = 'warming';
         s.actionLabel = 'Relighting campfire';
         s.thought = 'Our campfire died down—heading back with timber to relight the hearth.';
         s.targetEntityId = householdCampfire.id;
         s.targetX = pt.x;
         s.targetZ = pt.z;
-        s.actionTimer = 360;
+        s.actionTimer = 80;
         return;
       }
       if (canChopTrees) {
         const tree = findNearestResource(
           s,
           ctx.resources,
-          (r) => (r.kind === 'pine' || r.kind === 'oak') && r.amount > 0
+          (r) => (r.kind === 'pine' || r.kind === 'oak') && r.amount > 0,
+          ctx.allSurvivors
         );
         if (tree) {
+          const pt = resourceApproachPoint(s, tree, 1.3);
           s.action = 'chopping';
           s.actionLabel = 'Gathering firewood';
           s.thought = 'The campfire went out—chopping firewood to get the hearth roaring again!';
           s.targetEntityId = tree.id;
-          s.targetX = tree.x;
-          s.targetZ = tree.z;
+          s.targetX = pt.x;
+          s.targetZ = pt.z;
           s.actionTimer = 46;
           return;
         }
@@ -3076,29 +3558,32 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
   // Priority 3: Exhaustion or Night Sleep
   if (s.needs.energy < 22 || (isNightTime(ctx.timeOfDay) && s.needs.energy < 58)) {
     if (bestHome) {
+      const pt = structureApproachPoint(s, bestHome, 0.35);
       s.action = 'sleeping';
       s.actionLabel = `Resting in ${STRUCTURE_BLUEPRINTS[bestHome.kind].name}`;
       s.thought = s.partnerName
         ? `Resting safely indoors with ${s.partnerName}.`
         : 'Resting safely indoors through the night.';
       s.targetEntityId = bestHome.id;
-      s.targetX = bestHome.x;
-      s.targetZ = bestHome.z;
+      s.targetX = pt.x;
+      s.targetZ = pt.z;
       return;
     }
     const tree = findNearestResource(
       s,
       ctx.resources,
-      (r) => (r.kind === 'oak' || r.kind === 'pine') && r.amount > 0
+      (r) => (r.kind === 'oak' || r.kind === 'pine') && r.amount > 0,
+      ctx.allSurvivors
     );
+    const sleepPt = tree ? resourceApproachPoint(s, tree, 1.45) : { x: s.x, z: s.z };
     s.action = 'sleeping';
     s.actionLabel = tree ? 'Sleeping beneath a tree' : 'Resting on the grass';
     s.thought = tree
       ? 'No roof yet—hunkering down beneath these pine boughs for the night.'
       : 'Resting under the open night sky.';
     s.targetEntityId = tree ? tree.id : null;
-    s.targetX = tree ? tree.x + 1.1 : s.x;
-    s.targetZ = tree ? tree.z + 1.1 : s.z;
+    s.targetX = sleepPt.x;
+    s.targetZ = sleepPt.z;
     return;
   }
 
@@ -3134,7 +3619,99 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       return;
     }
 
-    if (dir.focus === 'streak') {
+    if (dir.focus === 'celebrate' && activeCampfire) {
+      const pt = structureApproachPoint(s, activeCampfire, 1.45);
+      s.action = 'celebrating';
+      s.actionLabel = 'Campfire music & stories';
+      preserveThought();
+      if (!s.speechText) {
+        const memStory = s.memories?.[0]?.summary;
+        const songs = [
+          'Gather round the embers — let me play a tune!',
+          'Here is to another day alive in Hearthvale!',
+          memStory ? `Remember when: ${memStory.slice(0, 48)}` : 'Songs by firelight beat chores any night!',
+        ];
+        setSpeech(s, songs[Math.floor(Math.random() * songs.length)], 15);
+      }
+      s.targetEntityId = activeCampfire.id;
+      s.targetX = pt.x;
+      s.targetZ = pt.z;
+      s.actionTimer = 34;
+      ctx.onSocialEncounter?.(s, s, 'celebrate');
+      return;
+    }
+
+    if (dir.focus === 'gift') {
+      const giftCandidates = ctx.allSurvivors.filter(
+        (o) =>
+          o.id !== s.id &&
+          o.alive &&
+          o.action !== 'sleeping' &&
+          o.action !== 'fleeing' &&
+          (s.relationships[o.id] ?? 0) > -15
+      );
+      const targetPeer =
+        (dir.targetSurvivorId
+          ? giftCandidates.find((o) => o.id === dir.targetSurvivorId)
+          : null) ||
+        giftCandidates.sort((a, b) => (s.relationships[b.id] ?? 0) - (s.relationships[a.id] ?? 0))[0] ||
+        null;
+      const hasSomethingToGive =
+        s.inventory.food >= 2 || s.inventory.wood >= 2 || s.inventory.stone >= 2 || s.inventory.ore >= 1;
+      if (targetPeer && hasSomethingToGive) {
+        s.action = 'gifting';
+        s.actionLabel = `Bringing gift to ${targetPeer.name}`;
+        preserveThought();
+        s.targetEntityId = targetPeer.id;
+        s.targetX = targetPeer.x;
+        s.targetZ = targetPeer.z;
+        s.actionTimer = 55;
+        return;
+      }
+    }
+
+    if (dir.focus === 'steal' && !isChild) {
+      const victims = ctx.allSurvivors.filter(
+        (o) =>
+          o.id !== s.id &&
+          o.alive &&
+          o.partnerId !== s.id &&
+          (o.inventory.food >= 1 || o.inventory.wood >= 1 || o.inventory.ore >= 1 || o.inventory.stone >= 1)
+      );
+      const targetVictim =
+        (dir.targetSurvivorId ? victims.find((o) => o.id === dir.targetSurvivorId) : null) ||
+        victims.sort((a, b) => (s.relationships[a.id] ?? 0) - (s.relationships[b.id] ?? 0))[0] ||
+        null;
+      if (targetVictim) {
+        s.action = 'stealing';
+        s.actionLabel = `Sneaking toward ${targetVictim.name}`;
+        preserveThought();
+        s.targetEntityId = targetVictim.id;
+        s.targetX = targetVictim.x;
+        s.targetZ = targetVictim.z;
+        s.actionTimer = 55;
+        return;
+      }
+    }
+
+    if (dir.focus === 'breakaway' && !isChild && ctx.onBreakawayCamp) {
+      const sameCampCount = ctx.allSurvivors.filter(
+        (o) => o.alive && o.householdId === s.householdId
+      ).length;
+      if (sameCampCount >= 2) {
+        ctx.onBreakawayCamp(s, dir.reason || 'wanted to strike out and found a new camp');
+        s.aiDirective = null;
+        s.action = 'wandering';
+        s.actionLabel = 'Marching to new camp';
+        s.targetEntityId = null;
+        s.targetX = s.homeX;
+        s.targetZ = s.homeZ;
+        s.actionTimer = 8;
+        return;
+      }
+    }
+
+    if (dir.focus === 'streak' && !isChild) {
       const anyoneElseStreaking = ctx.allSurvivors.some(
         (o) => o.id !== s.id && o.alive && o.isStreaking
       );
@@ -3158,7 +3735,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
           setSpeech(s, streakLines[Math.floor(Math.random() * streakLines.length)], 13);
         }
         s.targetEntityId = null;
-        const spot = pickDryFreeRoamPoint(s, s.homeX, s.homeZ, 5, 13);
+        const spot = pickDryFreeRoamPoint(s, s.homeX, s.homeZ, 5, 13, ctx.allSurvivors);
         if (spot) {
           s.targetX = spot.x;
           s.targetZ = spot.z;
@@ -3213,7 +3790,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       s.targetEntityId = null;
       s.targetX = s.x;
       s.targetZ = s.z;
-      s.actionTimer = 34;
+      s.actionTimer = 15;
       return;
     }
 
@@ -3264,15 +3841,21 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
         s.actionTimer = 42;
         return;
       }
-      const bush = findNearestResource(s, ctx.resources, (r) => r.kind === 'berries' && r.amount > 0);
+      const bush = findNearestResource(
+        s,
+        ctx.resources,
+        (r) => r.kind === 'berries' && r.amount > 0,
+        ctx.allSurvivors
+      );
       if (bush) {
+        const pt = resourceApproachPoint(s, bush, 1.25);
         s.action = 'foraging';
         s.actionLabel = 'Foraging wild berries';
         preserveThought();
         s.targetEntityId = bush.id;
-        s.targetX = bush.x;
-        s.targetZ = bush.z;
-        s.actionTimer = 38;
+        s.targetX = pt.x;
+        s.targetZ = pt.z;
+        s.actionTimer = 34;
         return;
       }
     }
@@ -3281,16 +3864,18 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       const tree = findNearestResource(
         s,
         ctx.resources,
-        (r) => (r.kind === 'pine' || r.kind === 'oak') && r.amount > 0
+        (r) => (r.kind === 'pine' || r.kind === 'oak') && r.amount > 0,
+        ctx.allSurvivors
       );
       if (tree) {
+        const pt = resourceApproachPoint(s, tree, 1.3);
         s.action = 'chopping';
         s.actionLabel = 'Chopping timber';
         preserveThought();
         s.targetEntityId = tree.id;
-        s.targetX = tree.x;
-        s.targetZ = tree.z;
-        s.actionTimer = 50;
+        s.targetX = pt.x;
+        s.targetZ = pt.z;
+        s.actionTimer = 48;
         return;
       }
     }
@@ -3302,7 +3887,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
           (st) => st.kind === 'minepit' && st.buildProgress >= 1 && dist2D(s.x, s.z, st.x, st.z) < 28
         );
       if (pit) {
-        const pt = structureApproachPoint(s, pit, 0.9);
+        const pt = structureApproachPoint(s, pit, 1.0);
         s.action = 'digging';
         s.actionLabel = 'Digging in Mine Pit';
         preserveThought();
@@ -3312,25 +3897,31 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
         s.actionTimer = 46;
         return;
       }
-      const rock = findNearestResource(s, ctx.resources, (r) => r.kind === 'rock' && r.amount > 0);
+      const rock = findNearestResource(
+        s,
+        ctx.resources,
+        (r) => r.kind === 'rock' && r.amount > 0,
+        ctx.allSurvivors
+      );
       if (rock) {
+        const pt = resourceApproachPoint(s, rock, 1.3);
         s.action = 'mining';
         s.actionLabel = 'Quarrying stone';
         preserveThought();
         s.targetEntityId = rock.id;
-        s.targetX = rock.x;
-        s.targetZ = rock.z;
-        s.actionTimer = 58;
+        s.targetX = pt.x;
+        s.targetZ = pt.z;
+        s.actionTimer = 54;
         return;
       }
     }
 
-    if (dir.focus === 'hunt' && !isBlind && !isFrail && (!isOneLegged || s.hasSpear)) {
+    if (dir.focus === 'hunt' && !isChild && !isBlind && !isFrail && (!isOneLegged || s.hasSpear)) {
       let bestPrey: WildlifeEntity | null = null;
       let bestDist = 34;
       for (const w of ctx.wildlife || []) {
-        if (!w.alive) continue;
-        if (w.kind === 'wolf' && !s.hasSpear) continue;
+        if (!w.alive || w.kind === 'wanderer') continue;
+        if ((w.kind === 'wolf' || w.kind === 'bear') && !s.hasSpear) continue;
         const d = dist2D(s.x, s.z, w.x, w.z);
         if (d < bestDist && !segmentCrossesWater(s.x, s.z, w.x, w.z)) {
           bestDist = d;
@@ -3371,15 +3962,17 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
         const tree = findNearestResource(
           s,
           ctx.resources,
-          (r) => (r.kind === 'pine' || r.kind === 'oak') && r.amount > 0
+          (r) => (r.kind === 'pine' || r.kind === 'oak') && r.amount > 0,
+          ctx.allSurvivors
         );
         if (tree) {
+          const pt = resourceApproachPoint(s, tree, 1.3);
           s.action = 'chopping';
           s.actionLabel = 'Gathering firewood';
           preserveThought();
           s.targetEntityId = tree.id;
-          s.targetX = tree.x;
-          s.targetZ = tree.z;
+          s.targetX = pt.x;
+          s.targetZ = pt.z;
           s.actionTimer = 46;
           return;
         }
@@ -3398,20 +3991,20 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
         return;
       }
       if (activeCampfire) {
-        const pt = structureApproachPoint(s, activeCampfire, 0.9);
+        const pt = structureApproachPoint(s, activeCampfire, 1.15);
         s.action = 'warming';
         s.actionLabel = 'Relaxing by campfire';
         preserveThought();
         s.targetEntityId = activeCampfire.id;
         s.targetX = pt.x;
         s.targetZ = pt.z;
-        s.actionTimer = 90;
+        s.actionTimer = 45;
         return;
       }
     }
 
     if (dir.focus === 'explore') {
-      const roamSpot = pickDryFreeRoamPoint(s, s.x, s.z, 10, 26);
+      const roamSpot = pickDryFreeRoamPoint(s, s.x, s.z, 12, 32, ctx.allSurvivors);
       if (roamSpot) {
         s.action = 'wandering';
         s.actionLabel = 'Roaming the valley';
@@ -3419,7 +4012,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
         s.targetEntityId = null;
         s.targetX = roamSpot.x;
         s.targetZ = roamSpot.z;
-        s.actionTimer = 48;
+        s.actionTimer = 6 + Math.random() * 5;
         return;
       }
     }
@@ -3430,15 +4023,17 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
   const nearbyCrate = findNearestResource(
     s,
     ctx.resources,
-    (r) => r.kind === 'crate' && r.amount > 0 && dist2D(s.x, s.z, r.x, r.z) < 20
+    (r) => r.kind === 'crate' && r.amount > 0 && dist2D(s.x, s.z, r.x, r.z) < 20,
+    ctx.allSurvivors
   );
   if (nearbyCrate) {
+    const pt = resourceApproachPoint(s, nearbyCrate, 1.15);
     s.action = 'gathering_crate';
     s.actionLabel = 'Collecting divine crate';
     s.thought = 'A blessed crate appeared in the clearing! Let me unpack it.';
     s.targetEntityId = nearbyCrate.id;
-    s.targetX = nearbyCrate.x;
-    s.targetZ = nearbyCrate.z;
+    s.targetX = pt.x;
+    s.targetZ = pt.z;
     s.actionTimer = 20;
     return;
   }
@@ -3508,16 +4103,18 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       const tree = findNearestResource(
         s,
         ctx.resources,
-        (r) => (r.kind === 'pine' || r.kind === 'oak') && r.amount > 0
+        (r) => (r.kind === 'pine' || r.kind === 'oak') && r.amount > 0,
+        ctx.allSurvivors
       );
       if (tree) {
+        const pt = resourceApproachPoint(s, tree, 1.3);
         s.action = 'chopping';
         s.actionLabel = 'Gathering firewood';
         s.thought = 'Our hearth is running low—chopping firewood to keep it lit.';
         s.targetEntityId = tree.id;
-        s.targetX = tree.x;
-        s.targetZ = tree.z;
-        s.actionTimer = 48;
+        s.targetX = pt.x;
+        s.targetZ = pt.z;
+        s.actionTimer = 46;
         return;
       }
     }
@@ -3556,7 +4153,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
   }
 
   // Priority 7.2: Wildlife Hunting (Hunters, Sharp-Eyed, or residents needing meat/hides)
-  const canHunt = !isBlind && !isFrail && (!isOneLegged || s.hasSpear);
+  const canHunt = !isChild && !isBlind && !isFrail && (!isOneLegged || s.hasSpear);
   if (
     canHunt &&
     ctx.wildlife &&
@@ -3569,8 +4166,8 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     let bestPrey: WildlifeEntity | null = null;
     let bestDist = 24;
     for (const w of ctx.wildlife) {
-      if (!w.alive) continue;
-      if (w.kind === 'wolf' && !s.hasSpear) continue;
+      if (!w.alive || w.kind === 'wanderer') continue;
+      if ((w.kind === 'wolf' || w.kind === 'bear') && !s.hasSpear) continue;
       const d = dist2D(s.x, s.z, w.x, w.z);
       if (d < bestDist) {
         bestDist = d;
@@ -3672,6 +4269,90 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     }
   }
 
+  // Priority 7.55: Organic Evening Campfire Celebrations, Gifting, Rivalry Theft & Splinter Factions
+  if (!ctx.isOfflineCatchup && s.needs.hunger > 45 && s.needs.energy > 35) {
+    const isDuskOrFestival =
+      (ctx.timeOfDay >= 0.72 && ctx.timeOfDay <= 0.88) ||
+      ctx.activeWorldEvent?.kind === 'festival' ||
+      ctx.activeWorldEvent?.kind === 'harvest';
+    if (activeCampfire && isDuskOrFestival && Math.random() < 0.09) {
+      const pt = structureApproachPoint(s, activeCampfire, 1.55);
+      s.action = 'celebrating';
+      s.actionLabel = 'Campfire music & stories';
+      s.thought = 'Warm flames, good company, and a song under the valley stars.';
+      setSpeech(s, 'Who wants a song by the campfire tonight?', 13);
+      s.targetEntityId = activeCampfire.id;
+      s.targetX = pt.x;
+      s.targetZ = pt.z;
+      s.actionTimer = 30;
+      ctx.onSocialEncounter?.(s, s, 'celebrate');
+      return;
+    }
+
+    // Organic Breakaway Camp if deeply resentful of leader or campmates (adults only)
+    if (!isChild && ctx.onBreakawayCamp && Math.random() < 0.008) {
+      const campmates = ctx.allSurvivors.filter(
+        (o) => o.id !== s.id && o.alive && o.householdId === s.householdId
+      );
+      const leader = campmates.find((o) => o.isLeader);
+      const leaderRel = leader ? s.relationships[leader.id] ?? 0 : 0;
+      const hatedCampmates = campmates.filter((o) => (s.relationships[o.id] ?? 0) <= -45).length;
+      if (campmates.length >= 2 && (leaderRel <= -55 || hatedCampmates >= 2)) {
+        ctx.onBreakawayCamp(s, 'grew tired of camp politics and struck out independently');
+        s.action = 'wandering';
+        s.actionLabel = 'Founding splinter camp';
+        s.targetEntityId = null;
+        s.targetX = s.homeX;
+        s.targetZ = s.homeZ;
+        s.actionTimer = 8;
+        return;
+      }
+    }
+
+    // Organic Gifting (kind/romantic settlers) or Theft (bitter/hungry rivals)
+    if (s.socialCooldown <= 0 && Math.random() < 0.014) {
+      const hasGift = s.inventory.food >= 3 || s.inventory.wood >= 4 || s.inventory.ore >= 2;
+      if ((hasTrait(s, 'kind_hearted') || hasTrait(s, 'romantic')) && hasGift) {
+        const friend = ctx.allSurvivors.find(
+          (o) =>
+            o.id !== s.id &&
+            o.alive &&
+            o.action !== 'sleeping' &&
+            (s.relationships[o.id] ?? 0) >= 20
+        );
+        if (friend) {
+          s.action = 'gifting';
+          s.actionLabel = `Bringing gift to ${friend.name}`;
+          s.thought = `Want to bring ${friend.name} some extra supplies.`;
+          s.targetEntityId = friend.id;
+          s.targetX = friend.x;
+          s.targetZ = friend.z;
+          s.actionTimer = 50;
+          return;
+        }
+      } else if (!isChild && (hasTrait(s, 'hot_headed') || hasTrait(s, 'stubborn') || s.needs.mood < 42)) {
+        const rival = ctx.allSurvivors.find(
+          (o) =>
+            o.id !== s.id &&
+            o.alive &&
+            o.partnerId !== s.id &&
+            (s.relationships[o.id] ?? 0) <= -25 &&
+            (o.inventory.food >= 1 || o.inventory.wood >= 1 || o.inventory.ore >= 1)
+        );
+        if (rival) {
+          s.action = 'stealing';
+          s.actionLabel = `Sneaking near ${rival.name}`;
+          s.thought = `${rival.name} owes me — let's see what is in their pack.`;
+          s.targetEntityId = rival.id;
+          s.targetX = rival.x;
+          s.targetZ = rival.z;
+          s.actionTimer = 50;
+          return;
+        }
+      }
+    }
+  }
+
   // Priority 7.6: Occasional Free-Will Whims (Dance, Heckle, Slack Off, or VERY Rare Solo Streak)
   if (
     !ctx.isOfflineCatchup &&
@@ -3709,6 +4390,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       return;
     } else if (
       whim < 0.66 &&
+      !isChild &&
       !anyoneElseStreaking &&
       !isFrail &&
       ctx.temperatureC >= 14 &&
@@ -3727,12 +4409,12 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       s.thought = 'Forget chores and forget tunics—running wild and free for a minute!';
       setSpeech(s, 'WOOHOO! Free as the wind!', 13);
       s.targetEntityId = null;
-      const spot = pickDryFreeRoamPoint(s, s.homeX, s.homeZ, 5, 13);
+      const spot = pickDryFreeRoamPoint(s, s.homeX, s.homeZ, 6, 16, ctx.allSurvivors);
       if (spot) {
         s.targetX = spot.x;
         s.targetZ = spot.z;
       }
-      s.actionTimer = 26;
+      s.actionTimer = 24;
       return;
     } else {
       s.action = 'slacking';
@@ -3742,7 +4424,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
       s.targetEntityId = null;
       s.targetX = s.x;
       s.targetZ = s.z;
-      s.actionTimer = 30;
+      s.actionTimer = 14;
       return;
     }
   }
@@ -3808,34 +4490,42 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
         const tree = findNearestResource(
           s,
           ctx.resources,
-          (r) => (r.kind === 'pine' || r.kind === 'oak') && r.amount > 0
+          (r) => (r.kind === 'pine' || r.kind === 'oak') && r.amount > 0,
+          ctx.allSurvivors
         );
         if (tree) {
+          const pt = resourceApproachPoint(s, tree, 1.3);
           s.action = 'chopping';
           s.actionLabel = 'Chopping timber';
           s.thought = `Felling timber for the ${STRUCTURE_BLUEPRINTS[blueprintSite.kind].name}.`;
           s.targetEntityId = tree.id;
-          s.targetX = tree.x;
-          s.targetZ = tree.z;
-          s.actionTimer = 52;
+          s.targetX = pt.x;
+          s.targetZ = pt.z;
+          s.actionTimer = 48;
           return;
         }
       }
 
       if (needStone > 0 && s.inventory.stone < Math.min(needStone, 3) && canMineHeavy) {
-        const rock = findNearestResource(s, ctx.resources, (r) => r.kind === 'rock' && r.amount > 0);
+        const rock = findNearestResource(
+          s,
+          ctx.resources,
+          (r) => r.kind === 'rock' && r.amount > 0,
+          ctx.allSurvivors
+        );
         if (rock) {
+          const pt = resourceApproachPoint(s, rock, 1.3);
           s.action = 'mining';
           s.actionLabel = 'Quarrying stone';
           s.thought = `Quarrying stone for the ${STRUCTURE_BLUEPRINTS[blueprintSite.kind].name}.`;
           s.targetEntityId = rock.id;
-          s.targetX = rock.x;
-          s.targetZ = rock.z;
-          s.actionTimer = 62;
+          s.targetX = pt.x;
+          s.targetZ = pt.z;
+          s.actionTimer = 54;
           return;
         }
         if (minepit) {
-          const pt = structureApproachPoint(s, minepit, 0.9);
+          const pt = structureApproachPoint(s, minepit, 1.0);
           s.action = 'digging';
           s.actionLabel = 'Digging stone underground';
           s.thought = `Digging stone from the Mine Pit for the ${STRUCTURE_BLUEPRINTS[blueprintSite.kind].name}.`;
@@ -3853,7 +4543,7 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
         (needStone > 0 && s.inventory.stone > 0)
       ) {
         const bp = STRUCTURE_BLUEPRINTS[blueprintSite.kind];
-        const pt = structureApproachPoint(s, blueprintSite, 0.9);
+        const pt = structureApproachPoint(s, blueprintSite, 1.0);
         s.action = 'building';
         s.actionLabel = `Building ${bp.name} (${Math.round(blueprintSite.buildProgress * 100)}%)`;
         s.thought = `Working on the ${bp.name}.`;
@@ -3867,42 +4557,56 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
 
   // Priority 9: Visit Sky Shrine occasionally
   const shrine = ctx.structures.find((st) => st.kind === 'shrine' && st.buildProgress >= 1);
-  if (shrine && Math.random() < 0.2) {
-    const pt = structureApproachPoint(s, shrine, 1.0);
+  if (shrine && Math.random() < 0.14) {
+    const pt = structureApproachPoint(s, shrine, 1.15);
     s.action = 'praying';
     s.actionLabel = 'Contemplating the sky';
     s.thought = 'Looking skyward at the Shrine. Whatever weather arrives, Hearthvale endures.';
     s.targetEntityId = shrine.id;
     s.targetX = pt.x;
     s.targetZ = pt.z;
-    s.actionTimer = 180;
+    s.actionTimer = 25;
     return;
   }
 
   // Priority 10: Stockpile food if low
   if (s.inventory.food < 4) {
-    const bush = findNearestResource(s, ctx.resources, (r) => r.kind === 'berries' && r.amount > 0);
+    const bush = findNearestResource(
+      s,
+      ctx.resources,
+      (r) => r.kind === 'berries' && r.amount > 0,
+      ctx.allSurvivors
+    );
     if (bush) {
+      const pt = resourceApproachPoint(s, bush, 1.25);
       s.action = 'foraging';
       s.actionLabel = 'Foraging berries';
       s.thought = 'Picking a handful of berries to keep on hand.';
       s.targetEntityId = bush.id;
-      s.targetX = bush.x;
-      s.targetZ = bush.z;
-      s.actionTimer = 38;
+      s.targetX = pt.x;
+      s.targetZ = pt.z;
+      s.actionTimer = 34;
       return;
     }
   }
 
   // Priority 11: True Free Roam & Living ("Only 1 rule: live")
-  // Seek out partners, friends, or new faces, OR roam freely across the meadows & woods!
-  const otherAlive = ctx.allSurvivors.filter((o) => o.id !== s.id && o.alive);
-  if (otherAlive.length > 0 && Math.random() < 0.42 && s.socialCooldown <= 0) {
-    const partner = s.partnerId ? otherAlive.find((o) => o.id === s.partnerId) : null;
+  // Give each settler genuine independence to explore the valley instead of huddling in one spot!
+  const uncrowdedPeers = ctx.allSurvivors.filter((o) => {
+    if (o.id === s.id || !o.alive || o.action === 'sleeping') return false;
+    const neighborsNearPeer = ctx.allSurvivors.filter(
+      (p) => p.alive && p.id !== o.id && p.id !== s.id && dist2D(o.x, o.z, p.x, p.z) < 4.0
+    ).length;
+    return neighborsNearPeer < 2;
+  });
+  const socialImpulse =
+    s.partnerId || hasTrait(s, 'romantic') || hasTrait(s, 'charismatic') ? 0.28 : 0.16;
+  if (uncrowdedPeers.length > 0 && Math.random() < socialImpulse && s.socialCooldown <= 0) {
+    const partner = s.partnerId ? uncrowdedPeers.find((o) => o.id === s.partnerId) : null;
     const targetPeer =
-      partner && Math.random() < 0.6
+      partner && Math.random() < 0.65
         ? partner
-        : otherAlive[Math.floor(Math.random() * otherAlive.length)];
+        : uncrowdedPeers[Math.floor(Math.random() * uncrowdedPeers.length)];
     s.action = 'socializing';
     s.actionLabel =
       partner && targetPeer.id === partner.id
@@ -3912,30 +4616,95 @@ export function stepSurvivorAI(simDt: number, visualDt: number, ctx: AIWorldCont
     s.targetEntityId = targetPeer.id;
     s.targetX = targetPeer.x;
     s.targetZ = targetPeer.z;
-    s.actionTimer = 60;
+    s.actionTimer = 45;
     return;
   }
 
-  // Wide, carefree dry-land valley roaming (not trapped in a tiny circle!)
-  const roamRangeMin = isOneLegged || isBlind ? 4 : 8;
-  const roamRangeMax = isOneLegged || isBlind ? 14 : 28;
-  const roamAnchorX = Math.random() < 0.55 ? s.x : s.homeX;
-  const roamAnchorZ = Math.random() < 0.55 ? s.z : s.homeZ;
-  const roamSpot = pickDryFreeRoamPoint(s, roamAnchorX, roamAnchorZ, roamRangeMin, roamRangeMax);
+  // Wide, carefree valley free roam: cliffside overlooks, cross-ford adventures, or open meadows!
+  if (!isOneLegged && !isBlind && !isChild && Math.random() < 0.34) {
+    // Visit a scenic cliffside overlook OR a distant valley clearing (uses stone fords automatically!)
+    const useOverlook = Math.random() < 0.55;
+    if (useOverlook) {
+      const ov = SCENIC_OVERLOOKS[Math.floor(Math.random() * SCENIC_OVERLOOKS.length)];
+      const spot = findNearestWalkableSpot(
+        ov.x + (Math.random() - 0.5) * 4,
+        ov.z + (Math.random() - 0.5) * 4,
+        8
+      );
+      s.action = 'wandering';
+      s.actionLabel = `Exploring ${ov.name}`;
+      s.thought = `Hiking out to ${ov.name} to take in the valley cliffs and fresh air.`;
+      s.targetEntityId = null;
+      s.targetX = spot.x;
+      s.targetZ = spot.z;
+      s.actionTimer = 6 + Math.random() * 5;
+      return;
+    } else {
+      const zone = VALLEY_ZONES[Math.floor(Math.random() * VALLEY_ZONES.length)];
+      const spot = findNearestWalkableSpot(
+        zone.x + (Math.random() - 0.5) * 8,
+        zone.z + (Math.random() - 0.5) * 8,
+        8
+      );
+      s.action = 'wandering';
+      s.actionLabel = `Roaming ${zone.name}`;
+      s.thought = `Crossing the valley to explore ${zone.name} on my own terms.`;
+      s.targetEntityId = null;
+      s.targetX = spot.x;
+      s.targetZ = spot.z;
+      s.actionTimer = 6 + Math.random() * 5;
+      return;
+    }
+  }
+
+  // Visit a Traveling Wanderer if one is passing nearby!
+  const wanderer = ctx.wildlife?.find(
+    (w) => w.alive && w.kind === 'wanderer' && dist2D(s.x, s.z, w.x, w.z) < 28
+  );
+  if (wanderer && Math.random() < 0.28) {
+    s.action = 'wandering';
+    s.actionLabel = 'Greeting Traveling Merchant';
+    s.thought = 'Spotted the Traveling Merchant! Going over to swap news and wares.';
+    s.targetEntityId = null;
+    s.targetX = wanderer.x;
+    s.targetZ = wanderer.z;
+    s.actionTimer = 6;
+    return;
+  }
+
+  const roamRangeMin = isOneLegged || isBlind || isChild ? 5 : 10;
+  const roamRangeMax = isOneLegged || isBlind || isChild ? 16 : 36;
+  const roamAnchorX = Math.random() < 0.72 ? s.x : s.homeX;
+  const roamAnchorZ = Math.random() < 0.72 ? s.z : s.homeZ;
+  const roamSpot = pickDryFreeRoamPoint(
+    s,
+    roamAnchorX,
+    roamAnchorZ,
+    roamRangeMin,
+    roamRangeMax,
+    ctx.allSurvivors
+  );
   if (roamSpot) {
     s.action = 'wandering';
-    s.actionLabel = isBlind ? 'Listening to the valley' : 'Free-roaming the valley';
-    s.thought = isBlind
-      ? 'Following the breeze and birdsong across the clearing.'
-      : ctx.weather === 'icy'
-        ? `Crisp ${ctx.temperatureC}°C air—taking a slow walk across the frost.`
-        : ctx.weather === 'rain'
-          ? 'Enjoying the sound of rain across the meadow.'
-          : 'Just roaming wherever my feet take me today.';
+    s.actionLabel = isChild
+      ? 'Playing across the meadow'
+      : isBlind
+        ? 'Listening to the valley'
+        : 'Free-roaming the valley';
+    s.thought = isChild
+      ? 'Chasing butterflies and exploring the wildflowers!'
+      : isBlind
+        ? 'Following the breeze and birdsong across the clearing.'
+        : ctx.weather === 'icy'
+          ? `Crisp ${ctx.temperatureC}°C air—taking a slow walk across the frost.`
+          : ctx.weather === 'rain'
+            ? 'Enjoying the sound of rain across the meadow.'
+            : 'Just roaming wherever my feet take me today.';
     s.targetEntityId = null;
     s.targetX = roamSpot.x;
     s.targetZ = roamSpot.z;
-    s.actionTimer = 42;
+    // Brief scenic pause on arrival (5-9s) before choosing the next independent adventure!
+    s.actionTimer = 5 + Math.random() * 4;
     return;
   }
 }

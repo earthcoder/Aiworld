@@ -757,34 +757,54 @@ export class GodToolVfxSystem {
     }
   }
 
-  /** Warm visual sparks when AI residents chat, trade, form a family, argue, or vote for a leader. */
+  /** Warm visual sparks when AI residents chat, trade, gift, steal, celebrate, break away, form a family, argue, or vote. */
   public triggerSocialFx(
     x: number,
     z: number,
-    kind: 'chat' | 'trade' | 'partner' | 'child' | 'argue' | 'vote'
+    kind:
+      | 'chat'
+      | 'trade'
+      | 'partner'
+      | 'child'
+      | 'argue'
+      | 'vote'
+      | 'celebrate'
+      | 'steal'
+      | 'gift'
+      | 'breakaway'
   ) {
     const gy = groundHeightAt(x, z);
     const palette =
       kind === 'trade'
         ? { ring: '#fbbf24', start: '#fef3c7', end: '#f59e0b', count: 22 }
-        : kind === 'partner' || kind === 'child'
-          ? { ring: '#fb7185', start: '#ffe4e6', end: '#f43f5e', count: 34 }
-          : kind === 'argue'
-            ? { ring: '#f87171', start: '#fecaca', end: '#dc2626', count: 20 }
-            : kind === 'vote'
-              ? { ring: '#facc15', start: '#fef9c3', end: '#eab308', count: 36 }
-              : { ring: '#67e8f9', start: '#cffafe', end: '#38bdf8', count: 14 };
+        : kind === 'gift'
+          ? { ring: '#34d399', start: '#d1fae5', end: '#10b981', count: 26 }
+          : kind === 'celebrate'
+            ? { ring: '#f59e0b', start: '#fef08a', end: '#fb7185', count: 32 }
+            : kind === 'steal'
+              ? { ring: '#e11d48', start: '#fda4af', end: '#9f1239', count: 22 }
+              : kind === 'breakaway'
+                ? { ring: '#fb923c', start: '#ffedd5', end: '#ea580c', count: 34 }
+                : kind === 'partner' || kind === 'child'
+                  ? { ring: '#fb7185', start: '#ffe4e6', end: '#f43f5e', count: 34 }
+                  : kind === 'argue'
+                    ? { ring: '#f87171', start: '#fecaca', end: '#dc2626', count: 20 }
+                    : kind === 'vote'
+                      ? { ring: '#facc15', start: '#fef9c3', end: '#eab308', count: 36 }
+                      : { ring: '#67e8f9', start: '#cffafe', end: '#38bdf8', count: 14 };
 
     this.spawnRing(
       x,
       gy + 0.12,
       z,
       0.35,
-      kind === 'partner' || kind === 'child' || kind === 'vote' ? 4.0 : 2.3,
+      kind === 'partner' || kind === 'child' || kind === 'vote' || kind === 'celebrate' || kind === 'breakaway'
+        ? 4.0
+        : 2.3,
       palette.ring,
       0.65,
       0.88,
-      kind === 'argue'
+      kind === 'argue' || kind === 'steal'
     );
     this.emitGlowBurst({
       x,

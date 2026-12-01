@@ -1,4 +1,4 @@
-import type { RealMapProfile } from './types';
+import type { RealMapProfile, SeasonType } from './types';
 
 // ============================================================================
 // HEARTHVALE VALLEY — DEDICATED SHARED SURVIVAL WORLD
@@ -10,6 +10,49 @@ export const WORLD_RADIUS = 136;
 export const WATER_LEVEL = -0.38;
 
 export type ValleyBiome = 'river' | 'meadow' | 'forest' | 'iron_hills' | 'highland';
+
+/**
+ * Seasons rotate smoothly every 4 days (Spring -> Summer -> Autumn -> Winter).
+ * Day 1 starts in Spring so the valley opens lush and inviting.
+ */
+export function getSeasonFromDay(day: number): SeasonType {
+  const idx = Math.floor(Math.max(0, day - 1) / 4) % 4;
+  return (['spring', 'summer', 'autumn', 'winter'] as SeasonType[])[idx] ?? 'spring';
+}
+
+export function getSeasonalTempOffset(season: SeasonType): number {
+  switch (season) {
+    case 'spring':
+      return 0;
+    case 'summer':
+      return 6;
+    case 'autumn':
+      return -2;
+    case 'winter':
+      return -11;
+  }
+}
+
+export interface ScenicOverlook {
+  id: string;
+  name: string;
+  x: number;
+  z: number;
+}
+
+/**
+ * Dry scenic ledges, riverside bluffs & valley overlooks settlers can roam to freely.
+ */
+export const SCENIC_OVERLOOKS: ScenicOverlook[] = [
+  { id: 'north_cliffs', name: 'North Cliff Overlook', x: 18, z: -48 },
+  { id: 'east_bluff', name: 'Sunrise Bluff', x: 52, z: -12 },
+  { id: 'river_bend_east', name: 'Crystal River Bend', x: -3, z: 22 },
+  { id: 'lake_promenade', name: 'Southwater Shore', x: 14, z: 38 },
+  { id: 'west_escarpment', name: 'Ironcrag Escarpment', x: -50, z: 8 },
+  { id: 'cedar_ridge', name: 'Cedar Ridge Trail', x: -32, z: -44 },
+  { id: 'mossbrook_terrace', name: 'Mossbrook Terrace', x: 42, z: 32 },
+  { id: 'amber_bluff', name: 'Amberfield Bluff', x: -46, z: 36 },
+];
 
 export interface ValleyZonePreset {
   id: string;
@@ -363,15 +406,21 @@ export function groundHeightAt(x: number, z: number): number {
     }
   }
 
-  // Sweeping Alpine Valley Rim mountains framing the entire basin (r > 65)
-  if (dist > PLAYABLE_RADIUS + 3) {
+  // Dramatic stepped low-poly cliff escarpments & Alpine Valley Rim mountains framing the basin (r > 63.5)
+  if (dist > PLAYABLE_RADIUS + 1.5) {
+    const cliffT = smoothstep(dist, PLAYABLE_RADIUS + 1.5, PLAYABLE_RADIUS + 16);
     const rimT = smoothstep(dist, PLAYABLE_RADIUS + 3, WORLD_RADIUS - 4);
     const angle = Math.atan2(z, x);
+    // Crisp faceted stepped cliff shelves + jagged peaks around the outer perimeter
     const ridgeNoise =
-      0.68 +
-      0.32 * Math.sin(angle * 6.0 + 0.9) +
-      0.42 * Math.abs(fbm(x * 0.025 + 10, z * 0.025 - 7));
-    h += rimT * rimT * 34.0 * ridgeNoise;
+      0.72 +
+      0.34 * Math.sin(angle * 6.0 + 0.9) +
+      0.22 * Math.cos(angle * 11.0 - 0.6) +
+      0.44 * Math.abs(fbm(x * 0.026 + 10, z * 0.026 - 7));
+    const rawRise = cliffT * 5.8 + rimT * rimT * 36.0 * ridgeNoise;
+    // Quantized cliff terrace shelving makes steep low-poly escarpments read boldly
+    const terraced = rawRise + Math.sin(rawRise * 0.72) * 0.55;
+    h += terraced;
   }
 
   return h;

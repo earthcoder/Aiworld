@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { AdminDashboardModal } from './components/AdminDashboardModal';
 import { HudOverlay } from './components/HudOverlay';
@@ -348,6 +348,14 @@ export default function App() {
     }
   };
 
+  const getAdminAuthToken = useCallback(async () => {
+    try {
+      return firebaseUserRef.current ? await firebaseUserRef.current.getIdToken() : null;
+    } catch {
+      return null;
+    }
+  }, []);
+
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-[#111513]">
       {/* Isolated WebGL Viewport */}
@@ -478,13 +486,7 @@ export default function App() {
       {showAdminModal && (
         <AdminDashboardModal
           authUser={authUser}
-          getAuthToken={async () => {
-            try {
-              return firebaseUserRef.current ? await firebaseUserRef.current.getIdToken() : null;
-            } catch {
-              return null;
-            }
-          }}
+          getAuthToken={getAdminAuthToken}
           onClose={() => {
             setShowAdminModal(false);
             if (window.location.hash === '#admin') {

@@ -78,25 +78,27 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const [intervalDraft, setIntervalDraft] = useState<number>(75);
   const [resetConfirmText, setResetConfirmText] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const getAuthTokenRef = useRef(getAuthToken);
+  getAuthTokenRef.current = getAuthToken;
+  const adminSecretRef = useRef(adminSecret);
+  adminSecretRef.current = adminSecret;
+  const intervalDirtyRef = useRef(false);
 
-  const buildHeaders = useCallback(
-    async (secretOverride?: string): Promise<Record<string, string>> => {
-      const headers: Record<string, string> = {};
-      const secret = (secretOverride ?? adminSecret).trim();
-      if (secret) {
-        headers['X-Admin-Secret'] = secret;
-      }
-      const token = await getAuthToken();
-      if (token) {
-        headers.Authorization = `Bearer ${token}`;
-      }
-      return headers;
-    },
-    [adminSecret, getAuthToken]
-  );
+  const buildHeaders = useCallback(async (secretOverride?: string): Promise<Record<string, string>> => {
+    const headers: Record<string, string> = {};
+    const secret = (secretOverride ?? adminSecretRef.current).trim();
+    if (secret) {
+      headers['X-Admin-Secret'] = secret;
+    }
+    const token = await getAuthTokenRef.current();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    return headers;
+  }, []);
 
   const loadTelemetry = useCallback(
-    async (secretOverride?: string) => {
+    async (secretOverride?: string, forceSyncInterval = false) => {
       setLoading(true);
       setError(null);
       try {
@@ -111,7 +113,10 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
         }
         setTelemetry(data.world as AdminTelemetry);
         setActor(typeof data.actor === 'string' ? data.actor : 'admin');
-        if (typeof data.world?.brain?.intervalSec === 'number') {
+        if (
+          typeof data.world?.brain?.intervalSec === 'number' &&
+          (forceSyncInterval || !intervalDirtyRef.current)
+        ) {
           setIntervalDraft(data.world.brain.intervalSec);
         }
       } catch {
@@ -124,8 +129,8 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   );
 
   useEffect(() => {
-    void loadTelemetry();
-  }, [loadTelemetry]);
+    void loadTelemetry(undefined, true);
+  }, [loadTelemetry, authUser?.uid]);
 
   const updateConfig = async (patch: {
     brainPaused?: boolean;
@@ -149,6 +154,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       }
       setTelemetry(data.world as AdminTelemetry);
       if (typeof data.world?.brain?.intervalSec === 'number') {
+        intervalDirtyRef.current = false;
         setIntervalDraft(data.world.brain.intervalSec);
       }
       setNotice('Server settings updated.');
@@ -463,7 +469,10 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                       max={300}
                       step={5}
                       value={intervalDraft}
-                      onChange={(e) => setIntervalDraft(Number(e.target.value))}
+                      onChange={(e) => {
+                        intervalDirtyRef.current = true;
+                        setIntervalDraft(Number(e.target.value));
+                      }}
                       className="flex-1 accent-[#e5a94c]"
                     />
                     <button

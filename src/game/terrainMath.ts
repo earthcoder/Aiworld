@@ -218,8 +218,8 @@ export function getBestFordCrossing(
   return {
     x: fx,
     z: bestZ,
-    entryX: fx - dir * 5.2,
-    exitX: fx + dir * 5.6,
+    entryX: fx - dir * 6.2,
+    exitX: fx + dir * 6.6,
   };
 }
 
@@ -314,13 +314,15 @@ function computeRiverAndLakeCarve(x: number, z: number): { carve: number; fordFa
     const halfW = getRiverHalfWidth(z);
     const d = Math.abs(x - rx);
     const bankOuter = halfW + 3.4;
-    if (d < bankOuter) {
-      riverCarve = 1 - smoothstep(d, halfW * 0.52, bankOuter);
-      // Shallow gravel fords raise the riverbed slightly above WATER_LEVEL so AI can cross cleanly
+    if (d < bankOuter + 2.5) {
+      if (d < bankOuter) {
+        riverCarve = 1 - smoothstep(d, halfW * 0.52, bankOuter);
+      }
+      // Wide, gently graded stone fords raise the riverbed cleanly above WATER_LEVEL on both banks
       for (const fz of FORD_Z_LOCATIONS) {
         const fd = Math.abs(z - fz);
-        if (fd < 5.0) {
-          const ff = 1 - smoothstep(fd, 1.8, 5.0);
+        if (fd < 5.8) {
+          const ff = (1 - smoothstep(fd, 2.2, 5.8)) * (1 - smoothstep(d, bankOuter * 0.7, bankOuter + 2.5));
           if (ff > fordFactor) fordFactor = ff;
         }
       }
@@ -336,7 +338,7 @@ function computeRiverAndLakeCarve(x: number, z: number): { carve: number; fordFa
     lakeCarve = 1 - smoothstep(lDist, 0.42, 1.48);
   }
 
-  const carve = Math.max(riverCarve * (1 - fordFactor * 0.85), lakeCarve);
+  const carve = Math.max(riverCarve * (1 - fordFactor * 0.92), lakeCarve);
   return { carve, fordFactor };
 }
 
@@ -392,17 +394,24 @@ export function groundHeightAt(x: number, z: number): number {
     }
   }
 
+  // Guarantee dry valley floor never dips below WATER_LEVEL outside the intentional river & lake!
+  // Prevents accidental FBM sinkhole ponds (such as beside the z=12 ford) from trapping settlers.
+  const dryFloorMin = WATER_LEVEL + 0.52;
+  if (h < dryFloorMin) {
+    h = dryFloorMin + (h - dryFloorMin) * 0.12;
+  }
+
   // Carve Crystal River & Southwater Lake (with wide, dry walkable gravel fords)
   const { carve, fordFactor } = computeRiverAndLakeCarve(x, z);
   if (carve > 0) {
     const bedY = WATER_LEVEL - 1.05;
     h = h + (bedY - h) * carve;
   }
-  if (fordFactor > 0.08) {
+  if (fordFactor > 0.05) {
     // Lift the stone ford bed cleanly above WATER_LEVEL across the full crossing width
-    const minFordY = WATER_LEVEL + 0.34;
+    const minFordY = WATER_LEVEL + 0.42;
     if (h < minFordY) {
-      h = h + (minFordY - h) * Math.min(1, fordFactor * 1.35);
+      h = h + (minFordY - h) * Math.min(1, fordFactor * 1.45);
     }
   }
 
@@ -472,12 +481,33 @@ export function computeWaterBypassWaypoint(
   const startSide = getRiverSide(ax, az);
   const endSide = getRiverSide(bx, bz);
 
+  // Case 0: Currently standing on a narrow river ford — ALWAYS finish exiting straight onto the target bank first!
+  if (isNearFord(ax, az)) {
+    const nearestFord = getNearestFordPoint(ax, az);
+    const exitDir = endSide === 'east' ? 1 : -1;
+    const exitX = nearestFord.x + exitDir * 6.8;
+    if (Math.hypot(exitX - ax, nearestFord.z - az) > 1.4) {
+      return findNearestWalkableSpot(exitX, nearestFord.z, 6);
+    }
+  }
+
   // Case 1: Actually crossing Crystal River East <-> West
   if (startSide !== endSide) {
     const ford = getBestFordCrossing(ax, az, bx, bz);
-    // If not yet lined up with the ford's Z corridor, walk along our bank to the ford entry first
-    if (Math.abs(az - ford.z) > 2.3) {
-      return findNearestWalkableSpot(ford.entryX, ford.z, 6);
+    // If not yet lined up with the ford's Z corridor, walk along our dry bank to the ford entry first
+    if (Math.abs(az - ford.z) > 2.4) {
+      const entryPt = findNearestWalkableSpot(ford.entryX, ford.z, 6);
+      // If a river bend or Southwater Lake lies between us and the ford entry, detour onto open dry ground first
+      if (segmentCrossesWater(ax, az, entryPt.x, entryPt.z)) {
+        const sideSign = startSide === 'east' ? 1 : -1;
+        const midZ = (az + ford.z) * 0.5;
+        const bankSafeX = getRiverCenterX(midZ) + sideSign * (getRiverHalfWidth(midZ) + 8.5);
+        const bankDetour = findNearestWalkableSpot(bankSafeX, midZ, 8);
+        if (Math.hypot(bankDetour.x - ax, bankDetour.z - az) > 1.5) {
+          return bankDetour;
+        }
+      }
+      return entryPt;
     }
     // Once lined up with the ford, walk straight across to the far bank
     return findNearestWalkableSpot(ford.exitX, ford.z, 6);
@@ -490,13 +520,12 @@ export function computeWaterBypassWaypoint(
   // Check if Southwater Lake is the obstacle
   const lakeDx = (midX - LAKE_X) / (LAKE_RX + 4.5);
   const lakeDz = (midZ - LAKE_Z) / (LAKE_RZ + 4.5);
-  if (Math.hypot(lakeDx, lakeDz) < 1.35) {
-    // Steer around the lake on whichever side is closer to A and B
+  if (Math.hypot(lakeDx, lakeDz) < 1.45) {
     const candidates: [number, number][] = [
-      [LAKE_X + LAKE_RX + 5.5, LAKE_Z], // east shore
-      [LAKE_X, LAKE_Z - LAKE_RZ - 5.2], // north shore
-      [LAKE_X - LAKE_RX - 5.5, LAKE_Z], // west shore
-      [LAKE_X, LAKE_Z + LAKE_RZ + 5.2], // south shore
+      [LAKE_X + LAKE_RX + 6.0, LAKE_Z], // east shore
+      [LAKE_X, LAKE_Z - LAKE_RZ - 5.8], // north shore
+      [LAKE_X - LAKE_RX - 6.0, LAKE_Z], // west shore
+      [LAKE_X, LAKE_Z + LAKE_RZ + 5.8], // south shore
     ];
     let best: { x: number; z: number } | null = null;
     let bestCost = Infinity;
@@ -514,7 +543,7 @@ export function computeWaterBypassWaypoint(
 
   // Otherwise detour safely away from the river bend on our current dry side
   const sideSign = startSide === 'east' ? 1 : -1;
-  const safeX = getRiverCenterX(midZ) + sideSign * (getRiverHalfWidth(midZ) + 6.5);
+  const safeX = getRiverCenterX(midZ) + sideSign * (getRiverHalfWidth(midZ) + 7.5);
   const detour = findNearestWalkableSpot(safeX, midZ, 8);
   if (Math.hypot(detour.x - ax, detour.z - az) > 1.5) {
     return detour;

@@ -26,9 +26,11 @@ import {
 import {
   createTerrain,
   groundHeightAt,
+  isInWater,
   isWalkable,
   PLAYABLE_RADIUS,
   VALLEY_ZONES,
+  WATER_LEVEL,
   type TerrainBundle,
 } from './terrain';
 import { getSeasonFromDay } from './terrainMath';
@@ -43,6 +45,7 @@ import {
   type ChronicleEntry,
   type ClimateForecastPoint,
   type GamePhase,
+  type GazetteIssue,
   type GodTool,
   type HomeZone,
   type HudSettlerOpinion,
@@ -254,6 +257,43 @@ export class HearthvaleEngine {
   private meteors: FallingMeteor[] = [];
   private lightnings: LightningFlash[] = [];
 
+  // Living Valley Atmosphere (Clouds, Cliff Birds, Chimney Smoke, Fireflies, Autumn Leaves, Dirt Footpaths)
+  private cloudMat!: THREE.MeshStandardMaterial;
+  private clouds: { group: THREE.Group; speed: number; baseY: number; phase: number }[] = [];
+  private cliffBirds: {
+    group: THREE.Group;
+    leftWing: THREE.Mesh;
+    rightWing: THREE.Mesh;
+    radius: number;
+    angle: number;
+    speed: number;
+    altitude: number;
+    flapPhase: number;
+    tilt: number;
+  }[] = [];
+  private smokeMesh!: THREE.InstancedMesh;
+  private smokePuffs: {
+    active: boolean;
+    x: number;
+    y: number;
+    z: number;
+    vx: number;
+    vy: number;
+    vz: number;
+    life: number;
+    maxLife: number;
+    scale: number;
+  }[] = [];
+  private smokeSpawnTimer = 0;
+  private fireflyMesh!: THREE.InstancedMesh;
+  private fireflies: { x: number; y: number; z: number; phase: number; radius: number }[] = [];
+  private leafMesh!: THREE.InstancedMesh;
+  private autumnLeaves: { x: number; y: number; z: number; speed: number; drift: number; rot: number }[] = [];
+  private footpathMesh!: THREE.InstancedMesh;
+  private footpaths: { x: number; z: number; rot: number; scale: number }[] = [];
+  private footpathCursor = 0;
+  private footpathStampTimer = 0;
+
   // Raycasting & Input
   private raycaster = new THREE.Raycaster();
   private pointerNdc = new THREE.Vector2();
@@ -289,6 +329,7 @@ export class HearthvaleEngine {
   private iceCover = 0;
   private wetness = 0;
   private season: SeasonType = 'spring';
+  private seasonOverride: SeasonType | null = null;
   private activeWorldEvent: ActiveWorldEvent | null = null;
   private activeTool: GodTool = 'observe';
   private placementMode: PlacementMode = 'none';
@@ -297,6 +338,8 @@ export class HearthvaleEngine {
   private zoneNoticeTimer = 0;
   private followSurvivor = false;
   private followCamMode: 'orbit' | 'shoulder' = 'orbit';
+  private cinematicMode = false;
+  private cinematicAngle = 0.6;
   private idCounter = 1;
 
   private resources: WorldResource[] = [];
@@ -308,6 +351,7 @@ export class HearthvaleEngine {
   private selectedSurvivorId = '';
   private homeZones: HomeZone[] = [];
   private chronicle: ChronicleEntry[] = [];
+  private gazette: GazetteIssue[] = [];
   private brainStatus: BrainStatus | null = null;
   private inspected: InspectTarget | null = null;
 
@@ -389,11 +433,17 @@ export class HearthvaleEngine {
     this.controls.maxDistance = 108;
     this.controls.target.set(4, 1.2, 0);
     this.controls.addEventListener('start', () => {
+      let changed = false;
       if (this.followSurvivor) {
         this.followSurvivor = false;
         this.followCamMode = 'orbit';
-        this.pushHud(true);
+        changed = true;
       }
+      if (this.cinematicMode) {
+        this.cinematicMode = false;
+        changed = true;
+      }
+      if (changed) this.pushHud(true);
     });
 
     // Procedural Textures & Shared PBR Materials
@@ -535,6 +585,9 @@ export class HearthvaleEngine {
 
     // Dedicated God Tool particle & shockwave visual feedback system
     this.godVfx = new GodToolVfxSystem(this.scene);
+
+    // Living Valley Atmosphere: clouds, circling cliff birds, chimney smoke, fireflies, autumn leaves & dirt footpaths
+    this.initLivingAtmosphere();
 
     // Restore persistent always-running world OR seed a fresh valley
     const initialAlden = createInitialSurvivor(1, { name: 'Alden', tunicColor: RESIDENT_TUNIC_PALETTE[0] });
@@ -976,6 +1029,7 @@ export class HearthvaleEngine {
     this.startedAtMs = state.startedAtMs;
     this.day = state.day;
     this.season = state.season ?? getSeasonFromDay(state.day);
+    this.seasonOverride = state.seasonOverride ?? null;
     this.activeWorldEvent = state.activeWorldEvent ?? null;
     this.timeOfDay = state.timeOfDay;
     this.realTimeSynced = state.realTimeSynced;
@@ -995,6 +1049,7 @@ export class HearthvaleEngine {
     this.savedCoords = state.savedCoords;
     this.liveWeather = state.liveWeather;
     this.chronicle = state.chronicle;
+    this.gazette = Array.isArray(state.gazette) ? state.gazette : [];
     this.brainStatus = state.brainStatus ?? null;
     this.homeZones = Array.isArray(state.homeZones) ? state.homeZones : [];
 
@@ -1079,7 +1134,11 @@ export class HearthvaleEngine {
       if (!existing) {
         this.addStructureMesh(st);
       } else if (Math.abs(existing.position.x - st.x) > 0.05 || Math.abs(existing.position.z - st.z) > 0.05) {
-        existing.position.set(st.x, groundHeightAt(st.x, st.z), st.z);
+        const yPos =
+          st.kind === 'bridge'
+            ? Math.max(groundHeightAt(st.x, st.z), WATER_LEVEL + 0.08)
+            : groundHeightAt(st.x, st.z);
+        existing.position.set(st.x, yPos, st.z);
       }
     }
     for (const [id, mesh] of this.structureMeshes.entries()) {
@@ -1857,7 +1916,11 @@ export class HearthvaleEngine {
 
   private addStructureMesh(st: WorldStructure) {
     const mesh = buildStructureMesh(st.kind, this.materials);
-    mesh.position.set(st.x, groundHeightAt(st.x, st.z), st.z);
+    const yPos =
+      st.kind === 'bridge'
+        ? Math.max(groundHeightAt(st.x, st.z), WATER_LEVEL + 0.08)
+        : groundHeightAt(st.x, st.z);
+    mesh.position.set(st.x, yPos, st.z);
     mesh.rotation.y = st.rotation;
     const s = 0.25 + 0.75 * st.buildProgress;
     mesh.scale.set(1, s, 1);
@@ -1955,6 +2018,7 @@ export class HearthvaleEngine {
     const found = this.survivors.find((s) => s.id === id);
     if (!found) return;
     this.selectedSurvivorId = found.id;
+    this.cinematicMode = false;
     if (focusCamera) {
       this.focusCameraAt(found.x, found.z);
     }
@@ -2141,6 +2205,7 @@ export class HearthvaleEngine {
   }
 
   public toggleFollow() {
+    this.cinematicMode = false;
     if (!this.followSurvivor) {
       this.followSurvivor = true;
       this.followCamMode = 'orbit';
@@ -2154,14 +2219,37 @@ export class HearthvaleEngine {
   }
 
   public setFollowCamMode(mode: 'orbit' | 'shoulder') {
+    this.cinematicMode = false;
     this.followSurvivor = true;
     this.followCamMode = mode;
     this.pushHud(true);
   }
 
+  public setCinematicMode(enabled: boolean) {
+    this.cinematicMode = enabled;
+    if (enabled) {
+      this.followSurvivor = false;
+      this.followCamMode = 'orbit';
+      this.activeTool = 'observe';
+      this.hoverReticle.visible = false;
+      this.cinematicAngle = Math.atan2(this.camera.position.z, this.camera.position.x);
+    }
+    this.pushHud(true);
+  }
+
+  public toggleCinematicMode() {
+    this.setCinematicMode(!this.cinematicMode);
+  }
+
   public toggleMute() {
     this.sound.unlock();
     this.sound.setMuted(!this.sound.isMuted());
+    this.pushHud(true);
+  }
+
+  public setVolume(level: number) {
+    this.sound.unlock();
+    this.sound.setVolume(level);
     this.pushHud(true);
   }
 
@@ -3390,38 +3478,49 @@ export class HearthvaleEngine {
       const gaitFreq =
         w.state === 'fleeing'
           ? 14
-          : w.kind === 'rabbit'
+          : w.kind === 'rabbit' || w.kind === 'chicken'
             ? 11
-            : w.kind === 'bear'
-              ? 4.6
-              : w.kind === 'wanderer'
-                ? 5.8
-                : 7;
+            : w.kind === 'dog'
+              ? 9.5
+              : w.kind === 'bear'
+                ? 4.6
+                : w.kind === 'wanderer'
+                  ? 5.8
+                  : 7;
       const phase = this.simTime * gaitFreq + w.x * 1.3;
 
       if (moving) {
         if (w.kind === 'rabbit') {
           entry.rig.bodyPivot.position.y = Math.abs(Math.sin(phase)) * 0.22;
           entry.rig.bodyPivot.rotation.x = Math.cos(phase) * 0.14;
+        } else if (w.kind === 'chicken') {
+          entry.rig.bodyPivot.position.y = Math.abs(Math.sin(phase)) * 0.06;
+          entry.rig.bodyPivot.rotation.z = Math.sin(phase) * 0.08;
+          entry.rig.legs.forEach((leg, idx) => {
+            leg.rotation.x = Math.sin(phase + (idx % 2 === 0 ? 0 : Math.PI)) * 0.6;
+          });
+          entry.rig.head.rotation.x = Math.sin(phase * 1.5) * 0.18;
         } else if (w.kind === 'bear') {
           entry.rig.bodyPivot.position.y = Math.abs(Math.sin(phase)) * 0.08;
           entry.rig.bodyPivot.rotation.z = Math.sin(phase) * 0.05;
           entry.rig.legs.forEach((leg, idx) => {
             leg.rotation.x = Math.sin(phase + (idx % 2 === 0 ? 0 : Math.PI)) * 0.42;
           });
+          entry.rig.head.rotation.x = 0;
         } else if (w.kind === 'wanderer') {
           entry.rig.bodyPivot.position.y = Math.abs(Math.sin(phase)) * 0.07;
           entry.rig.bodyPivot.rotation.z = 0;
           entry.rig.legs.forEach((leg, idx) => {
             leg.rotation.x = Math.sin(phase + (idx % 2 === 0 ? 0 : Math.PI)) * 0.5;
           });
+          entry.rig.head.rotation.x = 0;
         } else {
           entry.rig.bodyPivot.position.y = Math.abs(Math.sin(phase)) * 0.06;
           entry.rig.legs.forEach((leg, idx) => {
             leg.rotation.x = Math.sin(phase + (idx % 2 === 0 ? 0 : Math.PI)) * 0.55;
           });
+          entry.rig.head.rotation.x = 0;
         }
-        entry.rig.head.rotation.x = 0;
       } else {
         entry.rig.bodyPivot.position.y = 0;
         entry.rig.bodyPivot.rotation.set(0, 0, 0);
@@ -3429,14 +3528,18 @@ export class HearthvaleEngine {
           leg.rotation.x = 0;
         });
         entry.rig.head.rotation.x =
-          w.kind === 'deer'
+          w.kind === 'deer' || w.kind === 'sheep'
             ? 0.35 + Math.sin(this.simTime * 2.2 + w.z) * 0.12
-            : w.kind === 'wanderer'
-              ? Math.sin(this.simTime * 1.4 + w.x) * 0.1
-              : 0.08;
+            : w.kind === 'chicken'
+              ? 0.28 + Math.abs(Math.sin(this.simTime * 5.2 + w.x)) * 0.25
+              : w.kind === 'wanderer'
+                ? Math.sin(this.simTime * 1.4 + w.x) * 0.1
+                : 0.08;
       }
       if (entry.rig.tail) {
-        entry.rig.tail.rotation.y = Math.sin(this.simTime * 4.5 + w.x) * 0.25;
+        const wagFreq = w.kind === 'dog' ? (w.ownerId ? 13.5 : 8.5) : 4.5;
+        const wagAmp = w.kind === 'dog' ? (w.ownerId ? 0.52 : 0.32) : 0.25;
+        entry.rig.tail.rotation.y = Math.sin(this.simTime * wagFreq + w.x) * wagAmp;
       }
     }
   }
@@ -3636,6 +3739,377 @@ export class HearthvaleEngine {
     }
   }
 
+  private initLivingAtmosphere() {
+    // 1. Drifting Low-Poly Clouds
+    const cloudGeo = new THREE.IcosahedronGeometry(1, 0);
+    this.cloudMat = new THREE.MeshStandardMaterial({
+      color: '#f5f6f2',
+      roughness: 0.96,
+      metalness: 0,
+      flatShading: true,
+      transparent: true,
+      opacity: 0.88,
+    });
+    for (let i = 0; i < 14; i++) {
+      const group = new THREE.Group();
+      const puffCount = 3 + (i % 3);
+      for (let p = 0; p < puffCount; p++) {
+        const puff = new THREE.Mesh(cloudGeo, this.cloudMat);
+        const rx = 2.4 + ((i * 7 + p * 3) % 5) * 0.45;
+        const ry = 1.05 + (p === 0 ? 0.5 : 0.15);
+        const rz = 1.8 + ((i * 5 + p * 4) % 4) * 0.35;
+        puff.scale.set(rx, ry, rz);
+        puff.position.set(
+          (p - (puffCount - 1) / 2) * 2.2,
+          p === 0 ? 0.35 : -0.1,
+          ((p % 2) - 0.5) * 1.1
+        );
+        group.add(puff);
+      }
+      const x = -85 + ((i * 19.3) % 170);
+      const z = -70 + ((i * 29.7) % 140);
+      const baseY = 27 + (i % 5) * 2.4;
+      group.position.set(x, baseY, z);
+      group.rotation.y = (i * 1.1) % (Math.PI * 2);
+      this.scene.add(group);
+      this.clouds.push({
+        group,
+        speed: 0.45 + (i % 4) * 0.22,
+        baseY,
+        phase: i * 1.3,
+      });
+    }
+
+    // 2. Circling Low-Poly Cliff Birds
+    const birdBodyGeo = new THREE.ConeGeometry(0.11, 0.48, 4);
+    birdBodyGeo.rotateX(Math.PI / 2);
+    const wingGeo = new THREE.BoxGeometry(0.46, 0.03, 0.16);
+    const birdMat = new THREE.MeshStandardMaterial({
+      color: '#2e3136',
+      roughness: 0.9,
+      flatShading: true,
+    });
+    for (let i = 0; i < 10; i++) {
+      const group = new THREE.Group();
+      const body = new THREE.Mesh(birdBodyGeo, birdMat);
+      const leftWing = new THREE.Mesh(wingGeo, birdMat);
+      leftWing.position.set(-0.22, 0.02, 0);
+      const rightWing = new THREE.Mesh(wingGeo, birdMat);
+      rightWing.position.set(0.22, 0.02, 0);
+      group.add(body, leftWing, rightWing);
+      this.scene.add(group);
+      this.cliffBirds.push({
+        group,
+        leftWing,
+        rightWing,
+        radius: 42 + (i % 5) * 6.5,
+        angle: (i / 10) * Math.PI * 2,
+        speed: 0.14 + (i % 3) * 0.045,
+        altitude: 15 + (i % 4) * 2.8,
+        flapPhase: i * 1.7,
+        tilt: (i % 2 === 0 ? 1 : -1) * 0.12,
+      });
+    }
+
+    // 3. Rising Chimney & Hearth Smoke Puffs
+    const smokeGeo = new THREE.IcosahedronGeometry(0.28, 0);
+    const smokeMat = new THREE.MeshStandardMaterial({
+      color: '#dfe3e6',
+      roughness: 1,
+      metalness: 0,
+      flatShading: true,
+      transparent: true,
+      opacity: 0.48,
+      depthWrite: false,
+    });
+    this.smokeMesh = new THREE.InstancedMesh(smokeGeo, smokeMat, 48);
+    this.smokeMesh.frustumCulled = false;
+    for (let i = 0; i < 48; i++) {
+      this.smokePuffs.push({
+        active: false,
+        x: 0,
+        y: -50,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        life: 0,
+        maxLife: 1,
+        scale: 0,
+      });
+      _mat4.makeTranslation(0, -50, 0);
+      this.smokeMesh.setMatrixAt(i, _mat4);
+    }
+    this.scene.add(this.smokeMesh);
+
+    // 4. Dusk & Night Meadow Fireflies (Spring & Summer)
+    const fireflyGeo = new THREE.OctahedronGeometry(0.09, 0);
+    const fireflyMat = new THREE.MeshBasicMaterial({
+      color: '#fde68a',
+      transparent: true,
+      opacity: 0.9,
+      depthWrite: false,
+    });
+    this.fireflyMesh = new THREE.InstancedMesh(fireflyGeo, fireflyMat, 60);
+    this.fireflyMesh.frustumCulled = false;
+    this.fireflyMesh.visible = false;
+    for (let i = 0; i < 60; i++) {
+      const angle = (i / 60) * Math.PI * 2 + (i % 7) * 0.4;
+      const dist = 6 + ((i * 11.7) % (PLAYABLE_RADIUS - 12));
+      const x = Math.cos(angle) * dist;
+      const z = Math.sin(angle) * dist;
+      this.fireflies.push({
+        x,
+        y: groundHeightAt(x, z) + 0.8 + (i % 5) * 0.35,
+        z,
+        phase: i * 0.91,
+        radius: 0.8 + (i % 4) * 0.45,
+      });
+    }
+    this.scene.add(this.fireflyMesh);
+
+    // 5. Drifting Autumn Leaves
+    const leafGeo = new THREE.BoxGeometry(0.16, 0.02, 0.11);
+    const leafMat = new THREE.MeshStandardMaterial({
+      roughness: 0.85,
+      metalness: 0,
+      flatShading: true,
+    });
+    this.leafMesh = new THREE.InstancedMesh(leafGeo, leafMat, 60);
+    this.leafMesh.frustumCulled = false;
+    this.leafMesh.visible = false;
+    const leafPalette = ['#d97736', '#c84b31', '#e0a43b', '#b5562c'];
+    for (let i = 0; i < 60; i++) {
+      this.autumnLeaves.push({
+        x: (Math.random() - 0.5) * 76,
+        y: 2 + Math.random() * 14,
+        z: (Math.random() - 0.5) * 76,
+        speed: 0.9 + Math.random() * 0.8,
+        drift: Math.random() * Math.PI * 2,
+        rot: Math.random() * Math.PI * 2,
+      });
+      this.leafMesh.setColorAt(i, _color.set(leafPalette[i % leafPalette.length]));
+    }
+    if (this.leafMesh.instanceColor) {
+      this.leafMesh.instanceColor.needsUpdate = true;
+    }
+    this.scene.add(this.leafMesh);
+
+    // 6. Worn Dirt Footpaths stamped organically where settlers walk
+    const pathGeo = new THREE.CylinderGeometry(0.68, 0.78, 0.03, 7);
+    const pathMat = new THREE.MeshStandardMaterial({
+      color: '#9a8465',
+      roughness: 0.98,
+      metalness: 0,
+      flatShading: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+    this.footpathMesh = new THREE.InstancedMesh(pathGeo, pathMat, 180);
+    this.footpathMesh.frustumCulled = false;
+    this.footpathMesh.receiveShadow = true;
+    for (let i = 0; i < 180; i++) {
+      _mat4.makeTranslation(0, -60, 0);
+      this.footpathMesh.setMatrixAt(i, _mat4);
+    }
+    this.scene.add(this.footpathMesh);
+  }
+
+  private updateLivingAtmosphere(dt: number) {
+    // 1. Drift clouds & softly tint by daylight/weather
+    const sunAngle = (this.timeOfDay - 0.25) * Math.PI * 2;
+    const sunElev = Math.sin(sunAngle);
+    const duskFactor = Math.max(0, 1 - Math.abs(sunElev) * 4.5);
+    const nightFactor = THREE.MathUtils.clamp(-sunElev * 2.4, 0, 1);
+    _colorA.set(this.weather === 'storm' ? '#7b8792' : '#f5f6f1');
+    if (duskFactor > 0.05) {
+      _colorB.set('#f4b48a');
+      _colorA.lerp(_colorB, duskFactor * 0.55);
+    }
+    if (nightFactor > 0.05) {
+      _colorB.set('#2c3a4c');
+      _colorA.lerp(_colorB, nightFactor * 0.75);
+    }
+    this.cloudMat.color.copy(_colorA);
+
+    const windMul = this.weather === 'storm' ? 2.4 : this.weather === 'rain' ? 1.5 : 1.0;
+    for (const c of this.clouds) {
+      c.group.position.x += c.speed * windMul * dt;
+      if (c.group.position.x > 95) c.group.position.x = -95;
+      c.group.position.y = c.baseY + Math.sin(this.simTime * 0.35 + c.phase) * 0.4;
+    }
+
+    // 2. Circle cliff birds overhead
+    for (const b of this.cliffBirds) {
+      b.angle += b.speed * dt;
+      const nx = Math.cos(b.angle) * b.radius;
+      const nz = Math.sin(b.angle) * (b.radius * 0.88);
+      const ny = b.altitude + Math.sin(this.simTime * 0.7 + b.flapPhase) * 1.2;
+      b.group.position.set(nx, ny, nz);
+      b.group.rotation.y = -b.angle;
+      b.group.rotation.z = b.tilt;
+      const flap = Math.sin(this.simTime * 7.5 + b.flapPhase) * 0.55;
+      b.leftWing.rotation.z = flap;
+      b.rightWing.rotation.z = -flap;
+    }
+
+    // 3. Spawn & animate chimney / campfire smoke
+    this.smokeSpawnTimer -= dt;
+    if (this.smokeSpawnTimer <= 0) {
+      this.smokeSpawnTimer = 0.42;
+      const emitters = this.structures.filter(
+        (st) =>
+          st.buildProgress >= 1 &&
+          (st.kind === 'cabin' ||
+            st.kind === 'cottage' ||
+            st.kind === 'grandhall' ||
+            (st.kind === 'campfire' && st.fuel > 5))
+      );
+      if (emitters.length > 0) {
+        const st = emitters[Math.floor(Math.random() * emitters.length)];
+        const slot = this.smokePuffs.find((p) => !p.active);
+        if (slot) {
+          const gy = groundHeightAt(st.x, st.z);
+          const heightOffset =
+            st.kind === 'grandhall'
+              ? 4.6
+              : st.kind === 'cottage'
+                ? 3.8
+                : st.kind === 'cabin'
+                  ? 3.2
+                  : 1.05;
+          slot.active = true;
+          slot.x = st.x + (Math.random() - 0.5) * 0.25;
+          slot.y = gy + heightOffset;
+          slot.z = st.z + (Math.random() - 0.5) * 0.25;
+          slot.vx = 0.32 + Math.random() * 0.22;
+          slot.vy = 0.85 + Math.random() * 0.35;
+          slot.vz = (Math.random() - 0.5) * 0.22;
+          slot.maxLife = 3.2 + Math.random() * 1.4;
+          slot.life = slot.maxLife;
+          slot.scale = st.kind === 'campfire' ? 0.55 : 0.72;
+        }
+      }
+    }
+
+    let smokeDirty = false;
+    for (let i = 0; i < this.smokePuffs.length; i++) {
+      const p = this.smokePuffs[i];
+      if (!p.active) continue;
+      smokeDirty = true;
+      p.life -= dt;
+      if (p.life <= 0) {
+        p.active = false;
+        _mat4.makeTranslation(0, -50, 0);
+        this.smokeMesh.setMatrixAt(i, _mat4);
+        continue;
+      }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.z += p.vz * dt;
+      const progress = 1 - p.life / p.maxLife;
+      const s = p.scale * (0.55 + progress * 1.45) * (1 - progress * 0.65);
+      _vec3.set(p.x, p.y, p.z);
+      _euler.set(progress * 2, progress * 3, 0);
+      _quat.setFromEuler(_euler);
+      _scale.set(s, s * 0.85, s);
+      _mat4.compose(_vec3, _quat, _scale);
+      this.smokeMesh.setMatrixAt(i, _mat4);
+    }
+    if (smokeDirty) {
+      this.smokeMesh.instanceMatrix.needsUpdate = true;
+    }
+
+    // 4. Fireflies at dusk & night during Spring / Summer (calm weather)
+    const activeSeason = this.season || getSeasonFromDay(this.day);
+    const showFireflies =
+      (activeSeason === 'spring' || activeSeason === 'summer') &&
+      this.weather === 'clear' &&
+      (this.timeOfDay > 0.72 || this.timeOfDay < 0.24);
+    this.fireflyMesh.visible = showFireflies;
+    if (showFireflies) {
+      _quat.identity();
+      for (let i = 0; i < this.fireflies.length; i++) {
+        const f = this.fireflies[i];
+        const t = this.simTime * 0.85 + f.phase;
+        const fx = f.x + Math.cos(t) * f.radius;
+        const fz = f.z + Math.sin(t * 1.15) * f.radius;
+        const fy = f.y + Math.sin(t * 1.8) * 0.38;
+        const pulse = 0.55 + 0.65 * Math.max(0, Math.sin(this.simTime * 3.1 + f.phase * 2));
+        _vec3.set(fx, fy, fz);
+        _scale.set(pulse, pulse, pulse);
+        _mat4.compose(_vec3, _quat, _scale);
+        this.fireflyMesh.setMatrixAt(i, _mat4);
+      }
+      this.fireflyMesh.instanceMatrix.needsUpdate = true;
+    }
+
+    // 5. Falling Autumn Leaves
+    const showLeaves = activeSeason === 'autumn';
+    this.leafMesh.visible = showLeaves;
+    if (showLeaves) {
+      for (let i = 0; i < this.autumnLeaves.length; i++) {
+        const lf = this.autumnLeaves[i];
+        lf.y -= lf.speed * dt;
+        lf.x += Math.sin(this.simTime * 1.2 + lf.drift) * 0.9 * dt + 0.35 * dt;
+        lf.z += Math.cos(this.simTime * 0.9 + lf.drift) * 0.6 * dt;
+        lf.rot += dt * 2.4;
+        if (lf.y < groundHeightAt(lf.x, lf.z) + 0.1) {
+          lf.y = 10 + Math.random() * 8;
+          lf.x = this.controls.target.x + (Math.random() - 0.5) * 64;
+          lf.z = this.controls.target.z + (Math.random() - 0.5) * 64;
+        }
+        _vec3.set(lf.x, lf.y, lf.z);
+        _euler.set(lf.rot * 0.8, lf.rot, Math.sin(lf.rot) * 0.5);
+        _quat.setFromEuler(_euler);
+        _scale.set(1, 1, 1);
+        _mat4.compose(_vec3, _quat, _scale);
+        this.leafMesh.setMatrixAt(i, _mat4);
+      }
+      this.leafMesh.instanceMatrix.needsUpdate = true;
+    }
+
+    // 6. Worn Dirt Footpaths stamped gently under walking settlers
+    this.footpathStampTimer -= dt;
+    if (this.footpathStampTimer <= 0 && this.survivors.length > 0) {
+      this.footpathStampTimer = 1.6;
+      let pathDirty = false;
+      for (const s of this.survivors) {
+        if (!s.alive || s.action === 'sleeping' || s.action === 'dead') continue;
+        if (Math.hypot(s.targetX - s.x, s.targetZ - s.z) < 0.7) {
+          continue;
+        }
+        if (isInWater(s.x, s.z)) continue;
+        const tooClose = this.footpaths.some((fp) => Math.hypot(fp.x - s.x, fp.z - s.z) < 2.2);
+        if (tooClose) continue;
+
+        const idx = this.footpathCursor % 180;
+        const rot = s.facing + (Math.random() - 0.5) * 0.6;
+        const sc = 0.82 + Math.random() * 0.42;
+        const entry = { x: s.x, z: s.z, rot, scale: sc };
+        if (this.footpaths.length < 180) {
+          this.footpaths.push(entry);
+        } else {
+          this.footpaths[idx] = entry;
+        }
+        this.footpathCursor++;
+
+        _vec3.set(s.x, groundHeightAt(s.x, s.z) + 0.03, s.z);
+        _euler.set(0, rot, 0);
+        _quat.setFromEuler(_euler);
+        _scale.set(sc, 1, sc * 1.25);
+        _mat4.compose(_vec3, _quat, _scale);
+        this.footpathMesh.setMatrixAt(idx, _mat4);
+        pathDirty = true;
+        break;
+      }
+      if (pathDirty) {
+        this.footpathMesh.instanceMatrix.needsUpdate = true;
+      }
+    }
+  }
+
   private updateCamera(dt: number) {
     if (this.phase === 'title') {
       this.titleOrbitAngle += dt * 0.14;
@@ -3646,6 +4120,24 @@ export class HearthvaleEngine {
         Math.sin(this.titleOrbitAngle) * r
       );
       this.camera.lookAt(0, 1.5, 0);
+      return;
+    }
+
+    if (this.cinematicMode) {
+      this.cinematicAngle += dt * 0.11;
+      const r = 46 + Math.sin(this.cinematicAngle * 0.5) * 5;
+      const desiredX = Math.cos(this.cinematicAngle) * r;
+      const desiredZ = Math.sin(this.cinematicAngle) * r;
+      const desiredY = 21 + Math.sin(this.cinematicAngle * 0.7) * 3.5;
+
+      this.controls.target.x = THREE.MathUtils.damp(this.controls.target.x, 0, 2.5, dt);
+      this.controls.target.y = THREE.MathUtils.damp(this.controls.target.y, 1.6, 2.5, dt);
+      this.controls.target.z = THREE.MathUtils.damp(this.controls.target.z, 0, 2.5, dt);
+
+      this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, desiredX, 2.2, dt);
+      this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, desiredY, 2.2, dt);
+      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, desiredZ, 2.2, dt);
+      this.controls.update();
       return;
     }
 
@@ -3732,6 +4224,7 @@ export class HearthvaleEngine {
     }
 
     this.updateAtmosphereAndLighting();
+    this.updateLivingAtmosphere(dt);
     this.syncSurvivorMesh(dt);
     this.syncWildlifeMeshes(dt);
     this.syncDynamicMeshes(dt);
@@ -3941,14 +4434,28 @@ export class HearthvaleEngine {
       wolf: { name: 'Grey Wolf', role: 'Wild Predator', loot: 'Prowls near camp · Yields 2 Food · 2 Hide' },
       bear: { name: 'Mountain Grizzly', role: 'Apex Wildlife', loot: 'Roams cliffside passes · Fearsome predator' },
       wanderer: { name: 'Traveling Merchant', role: 'Valley Peddler', loot: 'Wanders the river fords sharing news & stories' },
+      dog: {
+        name: w.petName ? `${w.petName} (Camp Dog)` : 'Stray Valley Dog',
+        role: w.ownerId ? 'Loyal Companion' : 'Friendly Stray',
+        loot: w.ownerId
+          ? 'Follows its companion faithfully & boosts settler mood'
+          : 'Friendly valley hound waiting for a settler to befriend it',
+      },
+      sheep: { name: 'Valley Sheep', role: 'Meadow Livestock', loot: 'Peacefully grazes near pastures · Warm wool' },
+      chicken: { name: 'Meadow Hen', role: 'Camp Poultry', loot: 'Scratches & pecks around clearings' },
     };
     const meta = labels[w.kind];
+    const owner = w.ownerId ? this.survivors.find((s) => s.id === w.ownerId) : null;
+    const details = [`Vitality: ${Math.round(w.hp)} / ${w.maxHp}`, meta.loot];
+    if (owner) {
+      details.unshift(`Companion of ${owner.name}`);
+    }
     this.inspected = {
       kind: 'wildlife',
       id: w.id,
       title: meta.name,
       subtitle: `${meta.role} · ${w.state}`,
-      details: [`Vitality: ${Math.round(w.hp)} / ${w.maxHp}`, meta.loot],
+      details,
     };
     this.pushHud(true);
   }
@@ -4045,6 +4552,7 @@ export class HearthvaleEngine {
       phase: this.phase,
       day: this.day,
       season: this.season || getSeasonFromDay(this.day),
+      seasonOverride: this.seasonOverride,
       activeWorldEvent: this.activeWorldEvent,
       timeOfDay: this.timeOfDay,
       timeString: this.formatClock(),
@@ -4071,7 +4579,9 @@ export class HearthvaleEngine {
       zoneNotice: this.zoneNotice,
       followSurvivor: this.followSurvivor,
       followCamMode: this.followCamMode,
+      cinematicMode: this.cinematicMode,
       muted: this.sound.isMuted(),
+      volume: this.sound.getVolume(),
       selectedSurvivorId: s?.id ?? '',
       leaderId: leaderObj?.id ?? null,
       leaderName: leaderObj?.name ?? null,
@@ -4081,11 +4591,16 @@ export class HearthvaleEngine {
         nickname: res.nickname,
         alive: res.alive,
         lifeStage: res.lifeStage ?? 'adult',
+        generation: res.generation ?? 1,
         tunicColor: res.tunicColor,
         appearance: res.appearance,
         ownerUid: res.ownerUid,
         ownerName: res.ownerName,
+        partnerId: res.partnerId ?? null,
         partnerName: res.partnerName,
+        parentIds: res.parentIds ?? undefined,
+        parentNames: res.parentNames ?? undefined,
+        relationships: res.relationships ? { ...res.relationships } : {},
         actionLabel: res.actionLabel,
         householdId: res.householdId,
         factionName: res.factionName || undefined,
@@ -4094,6 +4609,7 @@ export class HearthvaleEngine {
         isLeader: Boolean(res.isLeader),
       })),
       homeZones: this.homeZones,
+      gazette: this.gazette,
       survivor: s
         ? {
             id: s.id,
@@ -4340,6 +4856,12 @@ export class HearthvaleEngine {
     this.textures.dispose();
     this.materials.dispose();
     this.sound.dispose();
+
+    this.cloudMat?.dispose();
+    if (this.smokeMesh?.material instanceof THREE.Material) this.smokeMesh.material.dispose();
+    if (this.fireflyMesh?.material instanceof THREE.Material) this.fireflyMesh.material.dispose();
+    if (this.leafMesh?.material instanceof THREE.Material) this.leafMesh.material.dispose();
+    if (this.footpathMesh?.material instanceof THREE.Material) this.footpathMesh.material.dispose();
 
     this.scene.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh) {

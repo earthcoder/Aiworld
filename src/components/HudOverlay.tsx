@@ -4,6 +4,7 @@ import {
   BookOpen,
   Box,
   Brain,
+  Camera,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -15,14 +16,15 @@ import {
   Crown,
   Eye,
   Flame,
+  GitBranch,
   Hammer,
   Heart,
   Map as MapIcon,
   MapPin,
   Mountain,
-  Pause,
-  Play,
+  Newspaper,
   Radio,
+  Settings,
   Shield,
   ShieldAlert,
   Snowflake,
@@ -34,6 +36,7 @@ import {
   Users,
   Volume2,
   VolumeX,
+  Wand2,
   X,
   Zap,
 } from 'lucide-react';
@@ -60,16 +63,18 @@ interface HudOverlayProps {
   onToggleClimate: () => void;
   onToggleMinimap: () => void;
   onTogglePlayerModal: () => void;
+  onOpenGazette: () => void;
+  onOpenFamilyTree: () => void;
   onSelectSurvivor: (id: string) => void;
   onCycleSurvivor: (delta: number) => void;
   onFocusPosition: (x: number, z: number) => void;
   onCancelPlacement: () => void;
   onSelectTool: (tool: GodTool) => void;
   onSelectWeather: (mode: WeatherMode) => void;
-  onSetSpeed: (speed: number) => void;
   onToggleFollow: () => void;
+  onToggleCinematic: () => void;
   onToggleMute: () => void;
-  onResume: () => void;
+  onSetVolume: (volume: number) => void;
   onReincarnate: () => void;
   onCloseInspect: () => void;
   onRequestThought: (survivorId: string) => void;
@@ -160,16 +165,18 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
   onToggleClimate,
   onToggleMinimap,
   onTogglePlayerModal,
+  onOpenGazette,
+  onOpenFamilyTree,
   onSelectSurvivor,
   onCycleSurvivor,
   onFocusPosition,
   onCancelPlacement,
   onSelectTool,
   onSelectWeather,
-  onSetSpeed,
   onToggleFollow,
+  onToggleCinematic,
   onToggleMute,
-  onResume,
+  onSetVolume,
   onReincarnate,
   onCloseInspect,
   onRequestThought,
@@ -179,6 +186,8 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
 }) => {
   const [showChronicle, setShowChronicle] = useState(false);
   const [showMind, setShowMind] = useState(false);
+  const [showGodDrawer, setShowGodDrawer] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
   const [mobileStatusExpanded, setMobileStatusExpanded] = useState(false);
   const [thinkingCooldown, setThinkingCooldown] = useState(false);
   const [whisperDraft, setWhisperDraft] = useState('');
@@ -219,6 +228,24 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
     hud.weatherMode === 'live' && hud.conditionText ? hud.conditionText : weatherLabel;
 
   const s = hud.survivor;
+  const volumePct = Math.round((hud.volume ?? 0.7) * 100);
+  const activeToolMeta = TOOL_ITEMS.find((t) => t.id === hud.activeTool);
+
+  // Clean unobstructed Cinematic Photo Mode view
+  if (hud.cinematicMode) {
+    return (
+      <div className="pointer-events-none fixed inset-0 z-10">
+        <button
+          type="button"
+          onClick={onToggleCinematic}
+          className="pointer-events-auto fixed bottom-4 right-4 min-h-[44px] flex items-center gap-2 px-4 py-2 rounded-xl bg-[#131715]/86 border border-[#f3f1ea]/18 text-xs font-medium text-[#f3f1ea] hover:bg-[#1e2521] cursor-pointer"
+        >
+          <Camera className="w-4 h-4 text-[#e5b869]" />
+          <span>Exit Photo Mode (Esc)</span>
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className="pointer-events-none fixed inset-0 z-10">
@@ -929,11 +956,191 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
       )}
 
       {/* ====================================================================
-          UNIFIED COLLAPSIBLE BOTTOM CONTROL DOCK
-          (Single Slim Scrollable Bar on Mobile with ≥44px Touch Targets)
+          COLLAPSIBLE RIGHT-SIDE GOD TOOLS & WEATHER DRAWER
+          ==================================================================== */}
+      <div className="pointer-events-none fixed right-2 sm:right-4 top-1/2 -translate-y-1/2 z-20 flex items-center">
+        {/* Side Toggle Handle */}
+        <button
+          type="button"
+          onClick={() => setShowGodDrawer((v) => !v)}
+          aria-label={showGodDrawer ? 'Close God Tools drawer' : 'Open God Tools drawer'}
+          title="God Tools & Weather"
+          className={`pointer-events-auto min-h-[48px] px-2.5 py-3 flex flex-col items-center justify-center gap-1.5 rounded-l-xl border border-r-0 border-[#f3f1ea]/16 text-xs font-medium transition-colors cursor-pointer ${
+            showGodDrawer
+              ? 'bg-[#1b221e] text-[#f7f4ec]'
+              : hud.activeTool !== 'observe'
+                ? 'bg-[#2a2316]/95 text-[#f2c46d] border-[#e5a94c]/45'
+                : 'bg-[#131715]/92 text-[#d4d0c5] hover:text-white'
+          }`}
+        >
+          <Wand2 className="w-4 h-4 shrink-0" />
+          <span className="text-[10px] tracking-wide uppercase">
+            {hud.activeTool !== 'observe' && !showGodDrawer ? activeToolMeta?.label : 'Tools'}
+          </span>
+          {showGodDrawer ? (
+            <ChevronRight className="w-3.5 h-3.5 text-[#a9a69a]" />
+          ) : (
+            <ChevronLeft className="w-3.5 h-3.5 text-[#a9a69a]" />
+          )}
+        </button>
+
+        {/* Expandable Drawer Body */}
+        {showGodDrawer && (
+          <div className="pointer-events-auto w-[212px] sm:w-[228px] max-h-[76vh] overflow-y-auto rounded-xl rounded-l-none bg-[#131715]/95 border border-[#f3f1ea]/16 p-3 text-[#f3f1ea] space-y-3 shadow-2xl">
+            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[#f3f1ea]/10">
+              <span className="text-[11px] uppercase tracking-wider font-semibold text-[#e5b869]">
+                God Tools
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowGodDrawer(false)}
+                aria-label="Close God Tools"
+                className="p-1 rounded-md text-[#a9a69a] hover:text-white hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              {TOOL_ITEMS.map((tool) => {
+                const Icon = tool.icon;
+                const active = hud.activeTool === tool.id;
+                const activeCls =
+                  tool.tone === 'wrath'
+                    ? 'bg-[#b93838] text-white'
+                    : tool.tone === 'bless'
+                      ? 'bg-[#2f7d55] text-white'
+                      : 'bg-[#e5a94c] text-[#151410]';
+                return (
+                  <button
+                    key={tool.id}
+                    type="button"
+                    onClick={() => onSelectTool(tool.id)}
+                    title={`${tool.label} (${tool.keyNum})`}
+                    className={`min-h-[40px] flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                      active
+                        ? activeCls
+                        : 'bg-[#1d2320] text-[#d4d0c5] hover:bg-[#27302b] hover:text-white'
+                    } ${tool.id === 'observe' ? 'col-span-2 justify-center' : ''}`}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">{tool.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="pt-2 border-t border-[#f3f1ea]/10 space-y-1.5">
+              <div className="text-[10px] uppercase tracking-wider text-[#9c998d] font-medium">
+                Sky &amp; Weather
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {WEATHER_ITEMS.map((w) => {
+                  const Icon = w.icon;
+                  const active = hud.weatherMode === w.id;
+                  return (
+                    <button
+                      key={w.id}
+                      type="button"
+                      onClick={() => onSelectWeather(w.id)}
+                      title={`Weather: ${w.label}`}
+                      className={`min-h-[36px] flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-[#364d5c] text-[#f3f7fa]'
+                          : 'bg-[#1d2320] text-[#b8b5a9] hover:bg-[#27302b] hover:text-white'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{w.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* ====================================================================
+          SETTINGS POPOVER (Volume Slider, Mute Toggle & Cinematic Photo Mode)
+          ==================================================================== */}
+      {showSettings && !dockHidden && (
+        <div className="pointer-events-auto fixed bottom-[84px] sm:bottom-[92px] right-3 sm:right-6 z-20 w-[min(300px,92vw)] rounded-xl bg-[#131715]/96 border border-[#f3f1ea]/16 p-4 text-xs text-[#f3f1ea] shadow-2xl space-y-3.5">
+          <div className="flex items-center justify-between pb-2 border-b border-[#f3f1ea]/10">
+            <div className="flex items-center gap-2 font-semibold text-sm text-[#f7f4ec]">
+              <Settings className="w-4 h-4 text-[#e5b869]" />
+              <span>Audio &amp; View Settings</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowSettings(false)}
+              aria-label="Close settings"
+              className="p-1 rounded-md text-[#a9a69a] hover:text-white hover:bg-white/10 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-[#c9c5b8]">
+              <span>Sound Volume</span>
+              <span className="font-mono tabular-nums text-[#e5b869] font-medium">
+                {hud.muted ? 'Muted' : `${volumePct}%`}
+              </span>
+            </div>
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={onToggleMute}
+                aria-label={hud.muted ? 'Unmute audio' : 'Mute audio'}
+                className={`min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg transition-colors cursor-pointer ${
+                  hud.muted
+                    ? 'bg-[#3b2020] text-[#f0a39c]'
+                    : 'bg-[#222925] hover:bg-[#2d3631] text-[#f3f1ea]'
+                }`}
+              >
+                {hud.muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={hud.muted ? 0 : volumePct}
+                onChange={(e) => {
+                  const next = Number(e.target.value) / 100;
+                  onSetVolume(next);
+                  if (hud.muted && next > 0) {
+                    onToggleMute();
+                  }
+                }}
+                aria-label="Master sound volume"
+                className="flex-1 accent-[#e5a94c] cursor-pointer"
+              />
+            </div>
+          </div>
+
+          <div className="pt-2 border-t border-[#f3f1ea]/10">
+            <button
+              type="button"
+              onClick={() => {
+                setShowSettings(false);
+                onToggleCinematic();
+              }}
+              className="w-full min-h-[40px] flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-[#222925] hover:bg-[#2d3631] text-[#f3f1ea] font-medium transition-colors cursor-pointer"
+            >
+              <Camera className="w-4 h-4 text-[#e5b869]" />
+              <span>Enter Cinematic Photo Mode</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ====================================================================
+          SLIM CLEAN BOTTOM NAVIGATION DOCK (No Pause, No God-Tool Clutter)
           ==================================================================== */}
       <div
-        className={`pointer-events-none fixed bottom-2 sm:bottom-4 left-1/2 -translate-x-1/2 w-[min(1080px,96vw)] flex flex-col items-center transition-transform duration-200 ease-out ${
+        className={`pointer-events-none fixed bottom-2 sm:bottom-4 left-1/2 -translate-x-1/2 max-w-[96vw] flex flex-col items-center transition-transform duration-200 ease-out ${
           dockHidden ? 'translate-y-[calc(100%-28px)]' : 'translate-y-0'
         }`}
       >
@@ -946,7 +1153,7 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
           {dockHidden ? (
             <>
               <ChevronUp className="w-3.5 h-3.5" />
-              <span>Controls</span>
+              <span>Menu</span>
             </>
           ) : (
             <>
@@ -956,271 +1163,228 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
           )}
         </button>
 
-        {/* Main Horizontal Dock Surface: single scrollable strip on phones, full bar on desktop */}
-        <div className="pointer-events-auto w-full rounded-xl bg-[#131715]/94 border border-[#f3f1ea]/14 px-2 py-1.5 sm:px-3 sm:py-2 flex flex-nowrap overflow-x-auto lg:overflow-visible items-center justify-start lg:justify-between gap-1.5 sm:gap-2">
-          {/* Zone 1: God Powers */}
-          <div className="flex items-center gap-1 shrink-0">
-            {TOOL_ITEMS.map((tool) => {
-              const Icon = tool.icon;
-              const active = hud.activeTool === tool.id;
-              const activeCls =
-                tool.tone === 'wrath'
-                  ? 'bg-[#b93838] text-white'
-                  : tool.tone === 'bless'
-                    ? 'bg-[#2f7d55] text-white'
-                    : 'bg-[#e5a94c] text-[#151410]';
-              return (
-                <button
-                  key={tool.id}
-                  type="button"
-                  onClick={() => onSelectTool(tool.id)}
-                  title={`${tool.label} (${tool.keyNum})`}
-                  aria-label={tool.label}
-                  className={`min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                    active
-                      ? activeCls
-                      : 'text-[#d4d0c5] hover:bg-[#f3f1ea]/10 hover:text-white'
-                  }`}
-                >
-                  <Icon className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
-                  <span className={active ? 'inline' : 'hidden sm:inline'}>{tool.label}</span>
-                </button>
-              );
-            })}
-          </div>
+        {/* Clean Slim Dock Bar */}
+        <div className="pointer-events-auto rounded-xl bg-[#131715]/94 border border-[#f3f1ea]/14 px-2 py-1.5 sm:px-3 sm:py-2 flex flex-nowrap overflow-x-auto items-center gap-1 sm:gap-1.5">
+          <button
+            type="button"
+            onClick={onTogglePlayerModal}
+            title={
+              authUser
+                ? `Tribes & Valley Zones (${authUser.displayName}) (P)`
+                : 'Sign in with Google to found your 5-settler tribe & zone (P)'
+            }
+            aria-label="Tribes and Valley Zones"
+            className={`min-h-[44px] sm:min-h-[36px] flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              showPlayerModal
+                ? 'bg-[#e5a94c] text-[#151410]'
+                : authUser
+                  ? 'bg-[#25382e] text-[#9ee0b1] hover:bg-[#2f473b]'
+                  : 'bg-[#232a26] text-[#f3f1ea] hover:bg-[#2f3833]'
+            }`}
+          >
+            <Users className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+            <span>{authUser ? 'Tribes' : 'Sign In'}</span>
+          </button>
 
-          <div className="w-px h-6 bg-[#f3f1ea]/12 shrink-0" />
+          <button
+            type="button"
+            onClick={onToggleFollow}
+            title={
+              !hud.followSurvivor
+                ? 'Follow Settler — Orbit Cam (F)'
+                : hud.followCamMode === 'shoulder'
+                  ? 'Shoulder Follow-Cam Active — Click to stop (F)'
+                  : 'Orbit Follow-Cam Active — Click for Shoulder Cam (F)'
+            }
+            aria-label="Follow survivor camera"
+            className={`min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-0 flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              hud.followSurvivor
+                ? hud.followCamMode === 'shoulder'
+                  ? 'bg-[#2f7d55] text-white'
+                  : 'bg-[#e5a94c] text-[#151410]'
+                : 'text-[#d4d0c5] hover:bg-[#f3f1ea]/10 hover:text-white'
+            }`}
+          >
+            <Crosshair className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+            <span className="hidden sm:inline">
+              {hud.followSurvivor
+                ? hud.followCamMode === 'shoulder'
+                  ? 'Shoulder'
+                  : 'Follow'
+                : 'Follow'}
+            </span>
+          </button>
 
-          {/* Zone 2: Weather Controls */}
-          <div className="flex items-center gap-0.5 shrink-0">
-            {WEATHER_ITEMS.map((w) => {
-              const Icon = w.icon;
-              const active = hud.weatherMode === w.id;
-              return (
-                <button
-                  key={w.id}
-                  type="button"
-                  onClick={() => onSelectWeather(w.id)}
-                  title={`Weather: ${w.label}`}
-                  aria-label={`Weather: ${w.label}`}
-                  className={`min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center gap-1 px-2 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                    active
-                      ? 'bg-[#364d5c] text-[#f3f7fa]'
-                      : 'text-[#b5b2a6] hover:bg-[#f3f1ea]/10 hover:text-white'
-                  }`}
-                >
-                  <Icon className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
-                  <span className="hidden 2xl:inline">{w.label}</span>
-                </button>
-              );
-            })}
-          </div>
+          <div className="w-px h-5 bg-[#f3f1ea]/12 shrink-0" />
 
-          <div className="w-px h-6 bg-[#f3f1ea]/12 shrink-0" />
+          <button
+            type="button"
+            onClick={onOpenGazette}
+            title="The Hearthvale Gazette (Daily Recap)"
+            aria-label="Open Hearthvale Gazette"
+            className="min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-0 flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium text-[#d4d0c5] hover:bg-[#f3f1ea]/10 hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Newspaper className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0 text-[#e5b869]" />
+            <span className="hidden md:inline">Gazette</span>
+          </button>
 
-          {/* Zone 3: Real-Time Speed, Tribes, Follow, Map, Climate, Chronicle & Sound */}
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              onClick={() => onSetSpeed(hud.speed === 0 ? 1 : 0)}
-              aria-label={hud.speed === 0 ? 'Resume real-time simulation' : 'Pause simulation'}
-              title="Pause / Resume Live 1:1 (Space)"
-              className={`min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                hud.speed === 0
-                  ? 'bg-[#e5a94c] text-[#151410]'
+          <button
+            type="button"
+            onClick={onOpenFamilyTree}
+            title="Bloodlines & Faction Map"
+            aria-label="Open Family Tree and Faction Map"
+            className="min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-0 flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium text-[#d4d0c5] hover:bg-[#f3f1ea]/10 hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <GitBranch className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0 text-[#9ee0b1]" />
+            <span className="hidden md:inline">Family</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleMinimap}
+            title="Hearthvale Valley Map (G)"
+            aria-label="Toggle Hearthvale Valley Map"
+            className={`min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-0 flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              showMinimap && hud.mapData
+                ? 'bg-[#e5a94c] text-[#151410]'
+                : 'text-[#d4d0c5] hover:bg-[#f3f1ea]/10 hover:text-white'
+            }`}
+          >
+            <MapIcon className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+            <span className="hidden lg:inline">Map</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleClimate}
+            title="Global Climate Monitor (C)"
+            aria-label="Toggle Global Climate Monitor"
+            className={`min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-0 flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              showClimate
+                ? 'bg-[#e5a94c] text-[#151410]'
+                : 'text-[#d4d0c5] hover:bg-[#f3f1ea]/10 hover:text-white'
+            }`}
+          >
+            <Activity className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+            <span className="hidden lg:inline">Climate</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowChronicle((v) => !v)}
+            title="Valley Chronicle"
+            aria-label="Toggle chronicle"
+            className={`min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-0 flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              showChronicle
+                ? 'bg-[#f3f1ea]/18 text-white'
+                : 'text-[#d4d0c5] hover:bg-[#f3f1ea]/10 hover:text-white'
+            }`}
+          >
+            <BookOpen className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+            <span className="hidden xl:inline">Log</span>
+          </button>
+
+          <div className="w-px h-5 bg-[#f3f1ea]/12 shrink-0" />
+
+          <button
+            type="button"
+            onClick={onToggleCinematic}
+            title="Cinematic Photo Mode (Clean HUD & Scenic Orbit)"
+            aria-label="Enter Cinematic Photo Mode"
+            className="min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] flex items-center justify-center p-2 rounded-lg text-[#d4d0c5] hover:bg-[#f3f1ea]/10 hover:text-white transition-colors cursor-pointer shrink-0"
+          >
+            <Camera className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowSettings((v) => !v)}
+            title="Audio & View Settings"
+            aria-label="Open audio and view settings"
+            className={`min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-0 flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              showSettings
+                ? 'bg-[#e5a94c] text-[#151410]'
+                : hud.muted
+                  ? 'bg-[#2a1d1d] text-[#f0a39c] hover:bg-[#382626]'
                   : 'text-[#d4d0c5] hover:bg-[#f3f1ea]/10 hover:text-white'
-              }`}
-            >
-              {hud.speed === 0 ? <Play className="w-4 h-4 sm:w-3.5 sm:h-3.5" /> : <Pause className="w-4 h-4 sm:w-3.5 sm:h-3.5" />}
-              <span className="hidden sm:inline font-mono tabular-nums">{hud.speed === 0 ? 'Paused' : '1:1'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onTogglePlayerModal}
-              title={
-                authUser
-                  ? `Tribes & Valley Zones (${authUser.displayName}) (P)`
-                  : 'Sign in with Google to found your 5-settler tribe & zone (P)'
-              }
-              aria-label="Tribes and Valley Zones"
-              className={`min-h-[44px] sm:min-h-0 flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                showPlayerModal
-                  ? 'bg-[#e5a94c] text-[#151410]'
-                  : authUser
-                    ? 'bg-[#25382e] text-[#9ee0b1] hover:bg-[#2f473b]'
-                    : 'bg-[#232a26] text-[#f3f1ea] hover:bg-[#2f3833]'
-              }`}
-            >
-              <Users className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
-              <span>{authUser ? 'Tribes' : 'Sign In'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleFollow}
-              title={
-                !hud.followSurvivor
-                  ? 'Follow Settler — Orbit Cam (F)'
-                  : hud.followCamMode === 'shoulder'
-                    ? 'Shoulder Follow-Cam Active — Click to stop (F)'
-                    : 'Orbit Follow-Cam Active — Click for Shoulder Cam (F)'
-              }
-              aria-label="Follow survivor camera"
-              className={`min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center gap-1 px-2 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                hud.followSurvivor
-                  ? hud.followCamMode === 'shoulder'
-                    ? 'bg-[#2f7d55] text-white'
-                    : 'bg-[#e5a94c] text-[#151410]'
-                  : 'text-[#c9c5b8] hover:bg-[#f3f1ea]/10 hover:text-white'
-              }`}
-            >
-              <Crosshair className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
-              {hud.followSurvivor && (
-                <span className="hidden sm:inline">
-                  {hud.followCamMode === 'shoulder' ? 'Shoulder' : 'Follow'}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleMinimap}
-              title="Hearthvale Valley Map (G)"
-              aria-label="Toggle Hearthvale Valley Map"
-              className={`min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center p-2 rounded-lg transition-colors cursor-pointer ${
-                showMinimap && hud.mapData
-                  ? 'bg-[#e5a94c] text-[#151410]'
-                  : 'text-[#c9c5b8] hover:bg-[#f3f1ea]/10 hover:text-white'
-              }`}
-            >
-              <MapIcon className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleClimate}
-              title="Global Climate Monitor (C)"
-              aria-label="Toggle Global Climate Monitor"
-              className={`min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center p-2 rounded-lg transition-colors cursor-pointer ${
-                showClimate
-                  ? 'bg-[#e5a94c] text-[#151410]'
-                  : 'text-[#c9c5b8] hover:bg-[#f3f1ea]/10 hover:text-white'
-              }`}
-            >
-              <Activity className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowChronicle((v) => !v)}
-              title="Valley Chronicle"
-              aria-label="Toggle chronicle"
-              className={`min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center p-2 rounded-lg transition-colors cursor-pointer ${
-                showChronicle
-                  ? 'bg-[#f3f1ea]/18 text-white'
-                  : 'text-[#c9c5b8] hover:bg-[#f3f1ea]/10 hover:text-white'
-              }`}
-            >
-              <BookOpen className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleMute}
-              title={hud.muted ? 'Unmute Audio (M)' : 'Mute Audio (M)'}
-              aria-label={hud.muted ? 'Unmute audio' : 'Mute audio'}
-              className="min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center p-2 rounded-lg text-[#c9c5b8] hover:bg-[#f3f1ea]/10 hover:text-white transition-colors cursor-pointer"
-            >
-              {hud.muted ? <VolumeX className="w-4 h-4 sm:w-3.5 sm:h-3.5" /> : <Volume2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />}
-            </button>
-
-            {isAdminUser && onOpenAdmin && (
-              <button
-                type="button"
-                onClick={onOpenAdmin}
-                title="Admin Console"
-                aria-label="Open admin console"
-                className="min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center p-2 rounded-lg text-[#e5a94c] hover:bg-[#e5a94c]/15 transition-colors cursor-pointer"
-              >
-                <Shield className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-              </button>
+            }`}
+          >
+            {hud.muted ? (
+              <VolumeX className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+            ) : (
+              <Settings className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
             )}
-          </div>
+            <span className="hidden sm:inline">Settings</span>
+          </button>
+
+          {isAdminUser && onOpenAdmin && (
+            <button
+              type="button"
+              onClick={onOpenAdmin}
+              title="Admin Console"
+              aria-label="Open admin console"
+              className="min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] flex items-center justify-center p-2 rounded-lg text-[#e5a94c] hover:bg-[#e5a94c]/15 transition-colors cursor-pointer shrink-0"
+            >
+              <Shield className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+            </button>
+          )}
         </div>
       </div>
 
       {/* ====================================================================
-          PAUSE / SURVIVOR FALLEN MODAL
+          SURVIVOR FALLEN MODAL
           ==================================================================== */}
-      {(hud.phase === 'paused' || hud.phase === 'fallen') && (
+      {hud.phase === 'fallen' && s && (
         <div className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-[#0c0f0e]/72 p-4">
           <div className="w-full max-w-md rounded-2xl bg-[#161b18] border border-[#f3f1ea]/14 p-6 text-[#f3f1ea]">
             <div className="text-xs text-[#b5b2a6] mb-1">
-              {hud.phase === 'fallen' && s
-                ? `Generation ${s.generation} · Day ${hud.day}`
-                : `Day ${hud.day} · ${hud.timeString}`}
+              Generation {s.generation} · Day {hud.day}
             </div>
             <h2
               className="text-2xl font-semibold text-[#f7f4ec] mb-2"
               style={{ fontFamily: 'var(--font-display)' }}
             >
-              {hud.phase === 'fallen' && s ? `${s.name} Has Perished` : 'World Paused'}
+              {s.name} Has Perished
             </h2>
             <p className="text-sm text-[#c6c2b6] leading-relaxed mb-5">
-              {hud.phase === 'fallen' && s
-                ? `Succumbed to ${s.causeOfDeath || 'the elements'} after ${s.ageDays.toFixed(
-                    1
-                  )} days in Hearthvale. Their settlement remains standing for the next tribe.`
-                : 'Time stands still over the valley. Resume whenever you are ready.'}
+              Succumbed to {s.causeOfDeath || 'the elements'} after {s.ageDays.toFixed(1)} days in
+              Hearthvale. Their settlement remains standing for the next tribe.
             </p>
 
             {/* Survival Ledger */}
-            {s && (
-              <div className="grid grid-cols-2 gap-3 py-3 border-y border-[#f3f1ea]/10 mb-6 text-xs">
-                <div>
-                  <div className="text-[#9e9b90]">Era Reached</div>
-                  <div className="font-medium text-[#e5b869] mt-0.5">{s.stageName}</div>
-                </div>
-                <div>
-                  <div className="text-[#9e9b90]">Structures Built</div>
-                  <div className="font-mono tabular-nums text-[#f3f1ea] mt-0.5">
-                    {s.structuresBuilt}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[#9e9b90]">Blessings Received</div>
-                  <div className="font-mono tabular-nums text-[#7fd49c] mt-0.5">
-                    {s.blessingsReceived}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[#9e9b90]">Disasters Endured</div>
-                  <div className="font-mono tabular-nums text-[#ef857d] mt-0.5">
-                    {s.disastersEndured}
-                  </div>
+            <div className="grid grid-cols-2 gap-3 py-3 border-y border-[#f3f1ea]/10 mb-6 text-xs">
+              <div>
+                <div className="text-[#9e9b90]">Era Reached</div>
+                <div className="font-medium text-[#e5b869] mt-0.5">{s.stageName}</div>
+              </div>
+              <div>
+                <div className="text-[#9e9b90]">Structures Built</div>
+                <div className="font-mono tabular-nums text-[#f3f1ea] mt-0.5">
+                  {s.structuresBuilt}
                 </div>
               </div>
-            )}
+              <div>
+                <div className="text-[#9e9b90]">Blessings Received</div>
+                <div className="font-mono tabular-nums text-[#7fd49c] mt-0.5">
+                  {s.blessingsReceived}
+                </div>
+              </div>
+              <div>
+                <div className="text-[#9e9b90]">Disasters Endured</div>
+                <div className="font-mono tabular-nums text-[#ef857d] mt-0.5">
+                  {s.disastersEndured}
+                </div>
+              </div>
+            </div>
 
             <div className="flex items-center gap-3">
-              {hud.phase === 'fallen' ? (
-                <button
-                  type="button"
-                  onClick={onReincarnate}
-                  className="flex-1 min-h-[44px] py-2.5 px-4 rounded-xl bg-[#e5a94c] hover:bg-[#eeb863] text-[#171510] font-semibold text-sm transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  Send New Survivor
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={onResume}
-                  className="flex-1 min-h-[44px] py-2.5 px-4 rounded-xl bg-[#e5a94c] hover:bg-[#eeb863] text-[#171510] font-semibold text-sm transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  Resume World
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={onReincarnate}
+                className="flex-1 min-h-[44px] py-2.5 px-4 rounded-xl bg-[#e5a94c] hover:bg-[#eeb863] text-[#171510] font-semibold text-sm transition-colors cursor-pointer whitespace-nowrap"
+              >
+                Send New Survivor
+              </button>
             </div>
           </div>
         </div>

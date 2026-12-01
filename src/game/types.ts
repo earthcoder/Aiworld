@@ -40,6 +40,7 @@ export type StructureKind =
   | 'watchtower'
   | 'grandhall'
   | 'shrine'
+  | 'bridge'
   | 'gravestone';
 
 export type AIActionType =
@@ -196,7 +197,7 @@ export const JOB_LABELS: Record<AIJobRole, string> = {
   caretaker: 'Hearth Caretaker',
 };
 
-export type WildlifeKind = 'deer' | 'rabbit' | 'wolf' | 'bear' | 'wanderer';
+export type WildlifeKind = 'deer' | 'rabbit' | 'wolf' | 'bear' | 'wanderer' | 'dog' | 'sheep' | 'chicken';
 
 export interface WildlifeEntity {
   id: string;
@@ -212,6 +213,8 @@ export interface WildlifeEntity {
   stateTimer: number;
   walkCycle: number;
   alive: boolean;
+  ownerId?: string | null;
+  petName?: string | null;
 }
 
 export type HairStyle = 'short' | 'long' | 'bun' | 'mohawk' | 'wild' | 'bald';
@@ -366,6 +369,18 @@ export interface BrainStatus {
   estimatedCostUsd?: number;
   intervalSec?: number;
   paused?: boolean;
+  idleSleepEnabled?: boolean;
+  batchModeEnabled?: boolean;
+  idleSleeping?: boolean;
+}
+
+export interface GazetteIssue {
+  day: number;
+  season: SeasonType;
+  headline: string;
+  summary: string;
+  highlights: string[];
+  createdAtMs: number;
 }
 
 export interface HudSettlerOpinion {
@@ -576,11 +591,16 @@ export interface HudSurvivorSummary {
   name: string;
   nickname?: string;
   alive: boolean;
+  generation?: number;
   tunicColor: string;
   appearance?: SettlerAppearance;
   ownerUid: string | null;
   ownerName: string | null;
+  partnerId?: string | null;
   partnerName: string | null;
+  parentIds?: [string, string];
+  parentNames?: [string, string];
+  relationships?: Record<string, number>;
   traits: TraitId[];
   job: AIJobRole;
   isLeader: boolean;
@@ -594,6 +614,7 @@ export interface HudSnapshot {
   phase: GamePhase;
   day: number;
   season: SeasonType;
+  seasonOverride?: SeasonType | null;
   activeWorldEvent: ActiveWorldEvent | null;
   timeOfDay: number; // 0..1 (0.25 = 06:00, 0.5 = 12:00, 0.75 = 18:00)
   timeString: string;
@@ -617,7 +638,9 @@ export interface HudSnapshot {
   zoneNotice: string | null;
   followSurvivor: boolean;
   followCamMode: 'orbit' | 'shoulder';
+  cinematicMode: boolean;
   muted: boolean;
+  volume: number;
   selectedSurvivorId: string;
   leaderId: string | null;
   leaderName: string | null;
@@ -682,6 +705,7 @@ export interface HudSnapshot {
     wildlifeCount: number;
   };
   chronicle: ChronicleEntry[];
+  gazette: GazetteIssue[];
   inspected: InspectTarget | null;
   climateForecast: ClimateForecastPoint[];
   climateAdvisory: string;
@@ -871,6 +895,18 @@ export const STRUCTURE_BLUEPRINTS: Record<StructureKind, StructureBlueprint> = {
     shelterBonus: 0,
     buildDurationSec: 50400, // ~14.0 hours
   },
+  bridge: {
+    kind: 'bridge',
+    name: 'Timber Footbridge',
+    wood: 10,
+    stone: 2,
+    maxHp: 220,
+    radius: 3.4,
+    minStage: 0,
+    maxCount: 2,
+    shelterBonus: 0,
+    buildDurationSec: 2400, // ~40 minutes
+  },
   gravestone: {
     kind: 'gravestone',
     name: 'Memorial Stone',
@@ -927,6 +963,7 @@ export interface ServerWorldState {
   startedAtMs: number;
   day: number;
   season?: SeasonType;
+  seasonOverride?: SeasonType | null;
   activeWorldEvent?: ActiveWorldEvent | null;
   timeOfDay: number;
   realTimeSynced: boolean;
@@ -954,6 +991,7 @@ export interface ServerWorldState {
   resources: WorldResource[];
   structures: WorldStructure[];
   chronicle: ChronicleEntry[];
+  gazette?: GazetteIssue[];
   brainStatus?: BrainStatus;
   connectedObservers: number;
   revision: number;

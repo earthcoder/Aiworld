@@ -31,6 +31,7 @@ import {
   TRAIT_CATALOG,
   type ActiveWorldEvent,
   type ChronicleEntry,
+  type GazetteIssue,
   type GodTool,
   type HomeZone,
   type LiveWeatherPayload,
@@ -98,6 +99,8 @@ interface PersistedServerWorld {
   structures: WorldStructure[];
   chronicle: ChronicleEntry[];
   activeWorldEvent?: ActiveWorldEvent | null;
+  gazette?: GazetteIssue[];
+  seasonOverride?: SeasonType | null;
 }
 
 export type WeatherFetcherFn = (
@@ -174,6 +177,8 @@ export class ServerWorldSimulation {
   private resources: WorldResource[] = [];
   private structures: WorldStructure[] = [];
   private chronicle: ChronicleEntry[] = [];
+  private gazette: GazetteIssue[] = [];
+  private seasonOverride: SeasonType | null = null;
   private activeWorldEvent: ActiveWorldEvent | null = null;
   private nextEventCheckSec = 180;
 
@@ -251,16 +256,22 @@ export class ServerWorldSimulation {
 
   public setConnectedObservers(count: number) {
     this.connectedObservers = Math.max(0, count);
+    this.brain.setObserverCount(this.connectedObservers);
+  }
+
+  private getCurrentSeason(): SeasonType {
+    return this.seasonOverride ?? getSeasonFromDay(this.day);
   }
 
   public getHealthSummary() {
     const primary = this.primarySurvivor;
     const leader = this.leaderId ? this.survivors.find((s) => s.id === this.leaderId && s.alive) : null;
-    const season = getSeasonFromDay(this.day);
+    const season = this.getCurrentSeason();
     return {
       status: 'ok',
       day: this.day,
       season,
+      seasonOverride: this.seasonOverride,
       activeWorldEvent: this.activeWorldEvent,
       locationName: this.locationName,
       weather: this.weather,
@@ -307,6 +318,8 @@ export class ServerWorldSimulation {
   public updateAdminConfig(cfg: {
     brainPaused?: boolean;
     brainIntervalSec?: number;
+    idleSleepEnabled?: boolean;
+    batchModeEnabled?: boolean;
     speed?: number;
   }) {
     this.brain.setAdminConfig({
@@ -315,12 +328,131 @@ export class ServerWorldSimulation {
         typeof cfg.brainIntervalSec === 'number' && Number.isFinite(cfg.brainIntervalSec)
           ? cfg.brainIntervalSec
           : undefined,
+      idleSleepEnabled:
+        typeof cfg.idleSleepEnabled === 'boolean' ? cfg.idleSleepEnabled : undefined,
+      batchModeEnabled:
+        typeof cfg.batchModeEnabled === 'boolean' ? cfg.batchModeEnabled : undefined,
     });
     if (typeof cfg.speed === 'number' && ALLOWED_SPEEDS.has(cfg.speed)) {
       this.setSpeed(cfg.speed);
       return this.getAdminTelemetry();
     }
     this.revision++;
+    this.broadcastState();
+    return this.getAdminTelemetry();
+  }
+
+  public triggerAdminEvent(opts: {
+    eventKind?: ActiveWorldEvent['kind'] | 'clear';
+    seasonOverride?: SeasonType | 'auto';
+  }) {
+    if (opts.seasonOverride !== undefined) {
+      this.seasonOverride = opts.seasonOverride === 'auto' ? null : opts.seasonOverride;
+      const activeSeason = this.getCurrentSeason();
+      this.addChronicle(
+        opts.seasonOverride === 'auto'
+          ? `Seasons returned to the natural valley cycle (${activeSeason}).`
+          : `The valley winds shifted — ${activeSeason.charAt(0).toUpperCase() + activeSeason.slice(1)} arrived early!`,
+        'milestone'
+      );
+    }
+
+    if (opts.eventKind === 'clear') {
+      if (this.activeWorldEvent) {
+        const prevTitle = this.activeWorldEvent.title;
+        this.activeWorldEvent = null;
+        this.wildlife = this.wildlife.filter((w) => w.kind !== 'wanderer' && w.kind !== 'bear');
+        this.addChronicle(`${prevTitle} concluded peacefully.`, 'neutral');
+      }
+    } else if (opts.eventKind) {
+      const season = this.getCurrentSeason();
+      let nextEvt: ActiveWorldEvent | null = null;
+      if (opts.eventKind === 'wanderer') {
+        if (!this.wildlife.some((w) => w.alive && w.kind === 'wanderer')) {
+          this.spawnWildlife('wanderer');
+        }
+        nextEvt = {
+          id: this.nextId('evt'),
+          kind: 'wanderer',
+          title: 'Traveling Merchant Arrived',
+          description: 'A hooded valley peddler is roaming the river crossings with stories and wares.',
+          remainingSec: 720,
+          startedDay: this.day,
+        };
+      } else if (opts.eventKind === 'bear_sighting') {
+        if (!this.wildlife.some((w) => w.alive && w.kind === 'bear')) {
+          this.spawnWildlife('bear');
+        }
+        nextEvt = {
+          id: this.nextId('evt'),
+          kind: 'bear_sighting',
+          title: 'Grizzly Bear Sighted',
+          description: 'A massive mountain bear wandered down from the cliffside passes.',
+          remainingSec: 600,
+          startedDay: this.day,
+        };
+      } else if (opts.eventKind === 'festival') {
+        const title =
+          season === 'spring'
+            ? 'Spring Blossom Festival'
+            : season === 'summer'
+              ? 'Midsummer Hearth Night'
+              : season === 'autumn'
+                ? 'Autumn Lantern Festival'
+                : 'Midwinter Solstice Bonfire';
+        nextEvt = {
+          id: this.nextId('evt'),
+          kind: 'festival',
+          title,
+          description: 'Settlers gather around glowing fires to play music, share stories, and celebrate.',
+          remainingSec: 720,
+          startedDay: this.day,
+        };
+        this.onFxBroadcast({ type: 'sound', kind: 'bless' });
+      } else if (opts.eventKind === 'harvest') {
+        nextEvt = {
+          id: this.nextId('evt'),
+          kind: 'harvest',
+          title: 'Bountiful Harvest Feast',
+          description: 'Berries and valley gardens flourish as settlers share feasts by the hearth.',
+          remainingSec: 720,
+          startedDay: this.day,
+        };
+        this.onFxBroadcast({ type: 'sound', kind: 'bless' });
+      } else if (opts.eventKind === 'heatwave') {
+        nextEvt = {
+          id: this.nextId('evt'),
+          kind: 'heatwave',
+          title: 'Sunbaked Heatwave',
+          description: 'Warm canyon winds sweep across Hearthvale; shade and river breezes feel welcome.',
+          remainingSec: 600,
+          startedDay: this.day,
+        };
+      } else if (opts.eventKind === 'blizzard') {
+        nextEvt = {
+          id: this.nextId('evt'),
+          kind: 'blizzard',
+          title: 'Highland Squall',
+          description: 'Biting gusts sweep off the valley cliffs—keep the campfires stoked!',
+          remainingSec: 600,
+          startedDay: this.day,
+        };
+        this.weather = 'snow';
+        this.weatherTimer = Math.max(this.weatherTimer, 900);
+      }
+
+      if (nextEvt) {
+        this.activeWorldEvent = nextEvt;
+        this.addChronicle(
+          `${nextEvt.title}: ${nextEvt.description}`,
+          nextEvt.kind === 'bear_sighting' || nextEvt.kind === 'blizzard' ? 'danger' : 'blessing'
+        );
+      }
+    }
+
+    this.dirty = true;
+    this.revision++;
+    this.saveToDisk();
     this.broadcastState();
     return this.getAdminTelemetry();
   }
@@ -357,6 +489,8 @@ export class ServerWorldSimulation {
       structures: this.structures,
       chronicle: this.chronicle.slice(0, 32),
       activeWorldEvent: this.activeWorldEvent,
+      gazette: this.gazette.slice(0, 10),
+      seasonOverride: this.seasonOverride,
     };
   }
 
@@ -426,6 +560,14 @@ export class ServerWorldSimulation {
       candidate.activeWorldEvent && typeof candidate.activeWorldEvent === 'object'
         ? candidate.activeWorldEvent
         : null;
+    this.gazette = Array.isArray(candidate.gazette) ? candidate.gazette.slice(0, 10) : [];
+    this.seasonOverride =
+      candidate.seasonOverride === 'spring' ||
+      candidate.seasonOverride === 'summer' ||
+      candidate.seasonOverride === 'autumn' ||
+      candidate.seasonOverride === 'winter'
+        ? candidate.seasonOverride
+        : null;
     this.wildlife =
       Array.isArray(candidate.wildlife) && candidate.wildlife.length > 0
         ? candidate.wildlife.filter((w) => w && w.alive).slice(0, 40)
@@ -471,11 +613,15 @@ export class ServerWorldSimulation {
   }
 
   public getSnapshot(includeMap = true): ServerWorldState {
+    if (this.gazette.length === 0) {
+      this.compileDailyGazette(this.day);
+    }
     const base: ServerWorldState = {
       serverTimeMs: Date.now(),
       startedAtMs: this.startedAtMs,
       day: this.day,
-      season: getSeasonFromDay(this.day),
+      season: this.getCurrentSeason(),
+      seasonOverride: this.seasonOverride,
       activeWorldEvent: this.activeWorldEvent,
       timeOfDay: this.timeOfDay,
       realTimeSynced: this.realTimeSynced,
@@ -502,6 +648,7 @@ export class ServerWorldSimulation {
       resources: this.resources,
       structures: this.structures,
       chronicle: this.chronicle,
+      gazette: this.gazette.slice(0, 10),
       brainStatus: this.brain.getStatus(),
       connectedObservers: this.connectedObservers,
       revision: this.revision,
@@ -1573,7 +1720,7 @@ export class ServerWorldSimulation {
     const factionMember = this.survivors.find((s) => s.householdId === householdId && s.factionName);
     return {
       day: this.day,
-      season: getSeasonFromDay(this.day),
+      season: this.getCurrentSeason(),
       activeEventTitle: this.activeWorldEvent?.title ?? null,
       timeStr: this.formatClock(),
       dayPhaseLabel: this.getDayPhaseLabel(),
@@ -1590,7 +1737,7 @@ export class ServerWorldSimulation {
     const alive = this.survivors.filter((s) => s.alive);
     if (alive.length === 0) return;
 
-    // 1. Drain urgent queue (newly spawned tribes or player-requested thoughts)
+    // 1. Drain urgent queue (newly spawned tribes, whispers, or player-requested thoughts)
     while (this.urgentThinkQueue.length > 0) {
       const nextId = this.urgentThinkQueue[0];
       const found = alive.find((s) => s.id === nextId);
@@ -1606,24 +1753,132 @@ export class ServerWorldSimulation {
       return;
     }
 
-    // 2. Round-robin living settlers so each maintains an evolving personality & distinct agenda
+    // Smart AI Idle Sleep: skip background Gemini calls when 0 viewers are connected
+    if (this.brain.isIdleSleeping()) return;
+
+    // 2. Round-robin or batched reflection so settlers stay lively while slashing API calls
     const intervalMs = this.brain.getIntervalMs();
     if (nowMs - this.lastBrainDispatchMs < Math.min(intervalMs, 24_000)) return;
 
-    let oldest: SurvivorState | null = null;
-    let oldestTs = Infinity;
+    const due: SurvivorState[] = [];
     for (const s of alive) {
       if (s.action === 'fleeing' || s.action === 'dead') continue;
       const lastTs = s.brainLastThoughtAtMs ?? 0;
       if (nowMs - lastTs < intervalMs) continue;
-      if (lastTs < oldestTs) {
-        oldestTs = lastTs;
-        oldest = s;
-      }
+      due.push(s);
     }
+    due.sort((a, b) => (a.brainLastThoughtAtMs ?? 0) - (b.brainLastThoughtAtMs ?? 0));
 
-    if (oldest) {
-      void this.runSettlerThought(oldest.id);
+    if (due.length === 0) return;
+
+    if (this.brain.isBatchModeEnabled() && due.length >= 2) {
+      void this.runSettlerBatchThoughts(due.slice(0, 4).map((s) => s.id));
+    } else {
+      void this.runSettlerThought(due[0].id);
+    }
+  }
+
+  private async runSettlerBatchThoughts(survivorIds: string[]) {
+    const initialList = survivorIds
+      .map((id) => this.survivors.find((s) => s.id === id && s.alive))
+      .filter((s): s is SurvivorState => Boolean(s));
+    if (initialList.length === 0) return;
+
+    this.brainInFlight = true;
+    this.lastBrainDispatchMs = Date.now();
+    try {
+      const whisperMap = new Map<string, string | null>();
+      for (const s of initialList) {
+        whisperMap.set(s.id, s.pendingWhisper ?? null);
+      }
+      const batchResults = await this.brain.thinkForSettlerBatch(
+        initialList,
+        this.survivors,
+        this.buildBrainWorldSnapshot(initialList[0].householdId)
+      );
+      const now = Date.now();
+      let anyUpdated = false;
+      for (const [sid, result] of Object.entries(batchResults)) {
+        const s = this.survivors.find((x) => x.id === sid && x.alive);
+        if (!s) continue;
+        const consumedWhisper = whisperMap.get(sid) ?? null;
+        if (consumedWhisper && s.pendingWhisper === consumedWhisper) {
+          s.pendingWhisper = null;
+        }
+        s.brainLastThoughtAtMs = now;
+        s.personalitySummary = result.personalityNote;
+        s.personalGoal = result.personalGoal;
+        s.thought = result.thought;
+
+        const targetPeer = result.targetPersonName
+          ? this.survivors.find(
+              (o) =>
+                o.id !== s.id &&
+                o.alive &&
+                o.name.toLowerCase() === result.targetPersonName.toLowerCase()
+            )
+          : null;
+
+        const safeFocus =
+          s.lifeStage === 'child' && (result.focus === 'streak' || result.focus === 'breakaway')
+            ? 'explore'
+            : result.focus;
+
+        s.aiDirective = {
+          focus: safeFocus,
+          targetSurvivorId: targetPeer?.id ?? null,
+          reason: result.thought,
+          expiresAtMs: now + 180_000 + Math.floor(Math.random() * 60_000),
+        };
+
+        if (safeFocus === 'streak' && !s.isStreaking) {
+          s.isStreaking = true;
+          this.addChronicle(
+            `${s.name} tossed their clothes aside and started streaking across camp!`,
+            'neutral'
+          );
+        } else if (safeFocus === 'dress' && s.isStreaking) {
+          s.isStreaking = false;
+          this.addChronicle(`${s.name} finally put their clothes back on.`, 'neutral');
+        }
+
+        if (result.speech) {
+          setSpeech(s, result.speech, 14);
+        }
+
+        if (result.memorySummary) {
+          pushSettlerMemory(s, {
+            day: this.day,
+            timeStr: this.formatClock(),
+            withId: targetPeer?.id,
+            withName: targetPeer?.name,
+            summary: result.memorySummary,
+            sentiment: result.sentiment,
+          });
+        }
+
+        const inEmergency =
+          s.needs.hunger < 30 ||
+          s.needs.warmth < 30 ||
+          s.needs.energy < 20 ||
+          s.action === 'sleeping' ||
+          s.action === 'fleeing';
+        if (!inEmergency) {
+          s.decisionCooldown = 0;
+          s.actionTimer = Math.min(s.actionTimer, 0.25);
+        }
+        anyUpdated = true;
+      }
+
+      if (anyUpdated) {
+        this.dirty = true;
+        this.revision++;
+        if (this.connectedObservers > 0) {
+          this.broadcastState();
+        }
+      }
+    } finally {
+      this.brainInFlight = false;
     }
   }
 
@@ -1837,9 +2092,10 @@ export class ServerWorldSimulation {
       const prevTod = this.timeOfDay;
       this.timeOfDay = getLocalTimeOfDayInZone(this.timeZoneId);
       if (this.timeOfDay < prevTod - 0.5) {
-        const prevSeason = getSeasonFromDay(this.day);
+        const prevSeason = this.getCurrentSeason();
+        this.compileDailyGazette(this.day);
         this.day += 1;
-        const nextSeason = getSeasonFromDay(this.day);
+        const nextSeason = this.getCurrentSeason();
         this.addChronicle(`A new day (Day ${this.day}) dawned over Hearthvale.`, 'neutral');
         if (nextSeason !== prevSeason) {
           this.addChronicle(
@@ -1852,9 +2108,10 @@ export class ServerWorldSimulation {
       this.timeOfDay += dayDelta;
       while (this.timeOfDay >= 1) {
         this.timeOfDay -= 1;
-        const prevSeason = getSeasonFromDay(this.day);
+        const prevSeason = this.getCurrentSeason();
+        this.compileDailyGazette(this.day);
         this.day += 1;
-        const nextSeason = getSeasonFromDay(this.day);
+        const nextSeason = this.getCurrentSeason();
         this.addChronicle(`Dawn of Day ${this.day} broke over Hearthvale.`, 'neutral');
         if (nextSeason !== prevSeason) {
           this.addChronicle(
@@ -2012,10 +2269,16 @@ export class ServerWorldSimulation {
     const livingDeer = this.wildlife.filter((w) => w.alive && w.kind === 'deer').length;
     const livingRabbits = this.wildlife.filter((w) => w.alive && w.kind === 'rabbit').length;
     const livingWolves = this.wildlife.filter((w) => w.alive && w.kind === 'wolf').length;
+    const livingDogs = this.wildlife.filter((w) => w.alive && w.kind === 'dog').length;
+    const livingSheep = this.wildlife.filter((w) => w.alive && w.kind === 'sheep').length;
+    const livingChickens = this.wildlife.filter((w) => w.alive && w.kind === 'chicken').length;
     if (livingDeer < 4 && Math.random() < simDt / 5400) this.spawnWildlife('deer');
     if (livingRabbits < 5 && Math.random() < simDt / 4200) this.spawnWildlife('rabbit');
     if (livingWolves < 2 && Math.random() < simDt / 9600) this.spawnWildlife('wolf');
-    if (this.wildlife.length > 24) {
+    if (livingDogs < 2 && Math.random() < simDt / 600) this.spawnWildlife('dog');
+    if (livingSheep < 3 && Math.random() < simDt / 600) this.spawnWildlife('sheep');
+    if (livingChickens < 4 && Math.random() < simDt / 600) this.spawnWildlife('chicken');
+    if (this.wildlife.length > 36) {
       this.wildlife = this.wildlife.filter((w) => w.alive);
     }
 
@@ -2045,7 +2308,7 @@ export class ServerWorldSimulation {
     }
 
     // 5. Step All Autonomous Survivors (with traits, crafting, digging, hunting, love/hate, factions & celebrations!)
-    const currentSeason = getSeasonFromDay(this.day);
+    const currentSeason = this.getCurrentSeason();
     const newlyBorn: SurvivorState[] = [];
     for (const resident of this.survivors) {
       if (!resident.alive) continue;
@@ -2279,6 +2542,67 @@ export class ServerWorldSimulation {
     this.chronicle = [entry, ...this.chronicle].slice(0, 32);
   }
 
+  private compileDailyGazette(issueDay: number) {
+    const season = this.getCurrentSeason();
+    const alive = this.survivors.filter((s) => s.alive);
+    const children = alive.filter((s) => s.lifeStage === 'child');
+    const factions = Array.from(
+      new Set(alive.map((s) => s.factionName).filter((f): f is string => Boolean(f)))
+    );
+    const tamedDogs = this.wildlife.filter((w) => w.alive && w.kind === 'dog' && w.ownerId);
+    const builtCount = this.structures.filter(
+      (st) => st.buildProgress >= 1 && st.kind !== 'gravestone'
+    ).length;
+
+    const dayEntries = this.chronicle.filter((c) => c.day === issueDay);
+    const sourceEntries = dayEntries.length > 0 ? dayEntries : this.chronicle.slice(0, 6);
+    const highlights = sourceEntries
+      .filter((e) => !e.text.startsWith('A new day') && !e.text.startsWith('Dawn of Day'))
+      .slice(0, 5)
+      .map((e) => `${e.timeStr} — ${e.text}`);
+
+    let headline = `Day ${issueDay} in Hearthvale Valley`;
+    if (highlights.some((h) => /welcomed their child|grown up/i.test(h))) {
+      headline = 'New Generation Rising in Hearthvale';
+    } else if (highlights.some((h) => /splinter|founded/i.test(h))) {
+      headline = 'Rival Faction Breaks Ground Across the Valley';
+    } else if (highlights.some((h) => /caught|stole|pilfer/i.test(h))) {
+      headline = 'Camp Drama: Midnight Pilfering Sparks Gossip';
+    } else if (highlights.some((h) => /Festival|Feast|Bonfire|lute/i.test(h))) {
+      headline = 'Lanterns & Lutes Light Up the Valley Hearths';
+    } else if (this.activeWorldEvent) {
+      headline = this.activeWorldEvent.title;
+    } else if (alive.length === 0) {
+      headline = 'Quiet Cliffs Await the First Founders';
+    }
+
+    const summaryParts = [
+      `${alive.length} living resident${alive.length === 1 ? '' : 's'}${children.length > 0 ? ` (${children.length} child${children.length === 1 ? '' : 'ren'})` : ''}`,
+      `${builtCount} structure${builtCount === 1 ? '' : 's'} standing`,
+      factions.length > 0 ? `${factions.length} breakaway camp${factions.length === 1 ? '' : 's'}` : null,
+      tamedDogs.length > 0 ? `${tamedDogs.length} camp dog${tamedDogs.length === 1 ? '' : 's'}` : null,
+    ].filter(Boolean);
+
+    const issue: GazetteIssue = {
+      day: issueDay,
+      season,
+      headline,
+      summary: `${season.charAt(0).toUpperCase() + season.slice(1)} Edition · ${summaryParts.join(' · ')}.`,
+      highlights:
+        highlights.length > 0
+          ? highlights
+          : ['Wind whispered across the low-poly cliffs while wildlife roamed the river meadows.'],
+      createdAtMs: Date.now(),
+    };
+
+    const existingIdx = this.gazette.findIndex((g) => g.day === issueDay);
+    if (existingIdx >= 0) {
+      this.gazette[existingIdx] = issue;
+    } else {
+      this.gazette = [issue, ...this.gazette].slice(0, 10);
+    }
+  }
+
   private stepWorldEvents(simDt: number, isOfflineCatchup: boolean) {
     if (this.activeWorldEvent) {
       this.activeWorldEvent.remainingSec -= simDt;
@@ -2305,7 +2629,7 @@ export class ServerWorldSimulation {
     if (this.nextEventCheckSec > 0) return;
     this.nextEventCheckSec = 420 + Math.random() * 480; // Check every ~7–15 minutes
 
-    const season = getSeasonFromDay(this.day);
+    const season = this.getCurrentSeason();
     const roll = Math.random();
     let event: ActiveWorldEvent | null = null;
 
@@ -2453,7 +2777,7 @@ export class ServerWorldSimulation {
     if (this.weatherMode === 'live' && this.liveWeather && this.realTimeSynced) {
       return this.liveWeather.current.tempC;
     }
-    const season = getSeasonFromDay(this.day);
+    const season = this.getCurrentSeason();
     const sunCurve = Math.sin((this.timeOfDay - 0.25) * Math.PI * 2);
     let temp = 12.5 + sunCurve * 8.5 + getSeasonalTempOffset(season);
     if (this.activeWorldEvent?.kind === 'heatwave') temp += 7;
@@ -2592,8 +2916,11 @@ export class ServerWorldSimulation {
   private seedInitialWildlife() {
     this.wildlife = [];
     for (let i = 0; i < 8; i++) this.spawnWildlife('deer');
-    for (let i = 0; i < 10; i++) this.spawnWildlife('rabbit');
-    for (let i = 0; i < 4; i++) this.spawnWildlife('wolf');
+    for (let i = 0; i < 9; i++) this.spawnWildlife('rabbit');
+    for (let i = 0; i < 3; i++) this.spawnWildlife('wolf');
+    for (let i = 0; i < 2; i++) this.spawnWildlife('dog');
+    for (let i = 0; i < 3; i++) this.spawnWildlife('sheep');
+    for (let i = 0; i < 4; i++) this.spawnWildlife('chicken');
   }
 
   private seedInitialFiveFounders() {
@@ -2751,6 +3078,8 @@ export class ServerWorldSimulation {
         structures: this.structures,
         chronicle: this.chronicle.slice(0, 32),
         activeWorldEvent: this.activeWorldEvent,
+        gazette: this.gazette.slice(0, 10),
+        seasonOverride: this.seasonOverride,
       };
       const tmpPath = `${this.saveFilePath}.tmp`;
       fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
@@ -2825,10 +3154,32 @@ export class ServerWorldSimulation {
         saved.activeWorldEvent && typeof saved.activeWorldEvent === 'object'
           ? saved.activeWorldEvent
           : null;
+      this.gazette = Array.isArray(saved.gazette) ? saved.gazette.slice(0, 10) : [];
+      this.seasonOverride =
+        saved.seasonOverride === 'spring' ||
+        saved.seasonOverride === 'summer' ||
+        saved.seasonOverride === 'autumn' ||
+        saved.seasonOverride === 'winter'
+          ? saved.seasonOverride
+          : null;
       this.electionTimer = this.leaderId ? 3600 : 75;
 
       if (Array.isArray(saved.wildlife) && saved.wildlife.length > 0) {
         this.wildlife = saved.wildlife.filter((w) => w && w.alive);
+        // Welcome gentle camp dogs & livestock onto existing v7 saves without resetting!
+        if (!this.wildlife.some((w) => w.kind === 'dog')) {
+          this.spawnWildlife('dog');
+          this.spawnWildlife('dog');
+        }
+        if (!this.wildlife.some((w) => w.kind === 'sheep')) {
+          this.spawnWildlife('sheep');
+          this.spawnWildlife('sheep');
+        }
+        if (!this.wildlife.some((w) => w.kind === 'chicken')) {
+          this.spawnWildlife('chicken');
+          this.spawnWildlife('chicken');
+          this.spawnWildlife('chicken');
+        }
       } else {
         this.seedInitialWildlife();
       }

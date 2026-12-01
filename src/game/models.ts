@@ -1035,6 +1035,59 @@ export function buildStructureMesh(kind: StructureKind, mats: SharedMaterialLibr
     railR.position.set(0.24, 0.65, 0.92);
     railR.rotation.x = 0.42;
     g.add(railR);
+  } else if (kind === 'bridge') {
+    // Low-poly arched Timber Footbridge spanning a river ford along the X axis
+    const span = 8.4;
+    const width = 2.4;
+    // Stone bank abutments
+    [-span / 2 + 0.3, span / 2 - 0.3].forEach((ax) => {
+      const abut = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.72, width + 0.45), mats.stoneDark);
+      abut.position.set(ax, 0.16, 0);
+      g.add(abut);
+    });
+    // Twin arched side support beams
+    [-width / 2 + 0.14, width / 2 - 0.14].forEach((bz) => {
+      const beamL = new THREE.Mesh(new THREE.BoxGeometry(span * 0.52, 0.2, 0.2), mats.woodDark);
+      beamL.position.set(-span * 0.24, 0.62, bz);
+      beamL.rotation.z = 0.08;
+      g.add(beamL);
+      const beamR = new THREE.Mesh(new THREE.BoxGeometry(span * 0.52, 0.2, 0.2), mats.woodDark);
+      beamR.position.set(span * 0.24, 0.62, bz);
+      beamR.rotation.z = -0.08;
+      g.add(beamR);
+    });
+    // Individual wooden deck planks curving smoothly across the arch
+    const plankCount = 11;
+    const plankGeo = new THREE.BoxGeometry(0.62, 0.11, width);
+    for (let i = 0; i < plankCount; i++) {
+      const t = i / (plankCount - 1);
+      const px = -span / 2 + 0.5 + t * (span - 1.0);
+      const archY = 0.56 + Math.sin(t * Math.PI) * 0.34;
+      const plank = new THREE.Mesh(plankGeo, i % 2 === 0 ? mats.wood : mats.woodDark);
+      plank.position.set(px, archY, 0);
+      plank.rotation.z = Math.cos(t * Math.PI) * 0.09;
+      g.add(plank);
+    }
+    // Railing posts & handrails on both sides
+    const postXs = [-3.6, -1.2, 1.2, 3.6];
+    const postGeo = new THREE.BoxGeometry(0.14, 0.92, 0.14);
+    [-width / 2 + 0.08, width / 2 - 0.08].forEach((rz) => {
+      for (const px of postXs) {
+        const t = (px + span / 2) / span;
+        const baseY = 0.56 + Math.sin(t * Math.PI) * 0.34;
+        const post = new THREE.Mesh(postGeo, mats.woodDark);
+        post.position.set(px, baseY + 0.44, rz);
+        g.add(post);
+      }
+      const railL = new THREE.Mesh(new THREE.BoxGeometry(span * 0.5, 0.1, 0.1), mats.wood);
+      railL.position.set(-span * 0.23, 1.46, rz);
+      railL.rotation.z = 0.08;
+      g.add(railL);
+      const railR = new THREE.Mesh(new THREE.BoxGeometry(span * 0.5, 0.1, 0.1), mats.wood);
+      railR.position.set(span * 0.23, 1.46, rz);
+      railR.rotation.z = -0.08;
+      g.add(railR);
+    });
   } else if (kind === 'gravestone') {
     addContactShadow(g, 0.9, mats.contactShadow);
     const mound = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.72, 0.22, 8), mats.soil);
@@ -1343,6 +1396,180 @@ export function buildWildlifeRig(kind: WildlifeKind, mats: SharedMaterialLibrary
     const lamp = new THREE.Mesh(new THREE.OctahedronGeometry(0.14, 0), mats.flameInner);
     lamp.position.set(0.44, 1.82, 0.24);
     bodyPivot.add(lamp);
+  } else if (kind === 'dog') {
+    // Loyal Low-Poly Camp Dog (chestnut coat, cream chest, red collar bandana, wagging tail)
+    addContactShadow(root, 0.48, mats.contactShadow);
+    const coat = new THREE.MeshStandardMaterial({
+      color: '#b87743',
+      flatShading: true,
+      roughness: 0.88,
+    });
+    const cream = new THREE.MeshStandardMaterial({
+      color: '#ebd9be',
+      flatShading: true,
+      roughness: 0.9,
+    });
+    const bandana = new THREE.MeshStandardMaterial({
+      color: '#c94b42',
+      flatShading: true,
+      roughness: 0.72,
+    });
+    customMats.push(coat, cream, bandana);
+
+    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.32, 0.68), coat);
+    torso.position.set(0, 0.42, 0);
+    bodyPivot.add(torso);
+    const chest = new THREE.Mesh(new THREE.DodecahedronGeometry(0.18, 0), cream);
+    chest.position.set(0, 0.4, 0.28);
+    bodyPivot.add(chest);
+    const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.17, 0.09, 7), bandana);
+    collar.position.set(0, 0.56, 0.28);
+    collar.rotation.x = 0.35;
+    bodyPivot.add(collar);
+
+    const legGeo = new THREE.BoxGeometry(0.1, 0.32, 0.1);
+    const legCoords: [number, number][] = [
+      [-0.12, 0.22],
+      [0.12, 0.22],
+      [-0.12, -0.22],
+      [0.12, -0.22],
+    ];
+    for (const [lx, lz] of legCoords) {
+      const leg = new THREE.Group();
+      leg.position.set(lx, 0.3, lz);
+      const limb = new THREE.Mesh(legGeo, coat);
+      limb.position.y = -0.14;
+      leg.add(limb);
+      bodyPivot.add(leg);
+      legs.push(leg);
+    }
+
+    head.position.set(0, 0.64, 0.36);
+    const skull = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.24, 0.28), coat);
+    head.add(skull);
+    const snout = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.12, 0.18), cream);
+    snout.position.set(0, -0.04, 0.18);
+    head.add(snout);
+    const nose = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.05, 0.05), mats.stoneDark);
+    nose.position.set(0, -0.01, 0.27);
+    head.add(nose);
+    [-0.14, 0.14].forEach((ex) => {
+      const ear = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.16, 0.1), mats.woodDark);
+      ear.position.set(ex, 0.04, -0.02);
+      ear.rotation.z = ex < 0 ? 0.25 : -0.25;
+      head.add(ear);
+    });
+    bodyPivot.add(head);
+
+    tail = new THREE.Group();
+    tail.position.set(0, 0.52, -0.34);
+    const tailMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.055, 0.3, 5), coat);
+    tailMesh.position.set(0, 0.1, -0.06);
+    tailMesh.rotation.x = -0.65;
+    tail.add(tailMesh);
+    bodyPivot.add(tail);
+  } else if (kind === 'sheep') {
+    // Fluffy Low-Poly Homestead Sheep
+    addContactShadow(root, 0.52, mats.contactShadow);
+    const wool = new THREE.MeshStandardMaterial({
+      color: '#efeae0',
+      flatShading: true,
+      roughness: 0.96,
+    });
+    const darkFace = new THREE.MeshStandardMaterial({
+      color: '#3c3734',
+      flatShading: true,
+      roughness: 0.85,
+    });
+    customMats.push(wool, darkFace);
+
+    const fleeceMain = new THREE.Mesh(new THREE.IcosahedronGeometry(0.38, 1), wool);
+    fleeceMain.scale.set(0.95, 0.88, 1.28);
+    fleeceMain.position.set(0, 0.52, 0);
+    bodyPivot.add(fleeceMain);
+    const fleeceRear = new THREE.Mesh(new THREE.DodecahedronGeometry(0.28, 0), wool);
+    fleeceRear.position.set(0, 0.54, -0.32);
+    bodyPivot.add(fleeceRear);
+
+    const legGeo = new THREE.BoxGeometry(0.09, 0.34, 0.09);
+    const legCoords: [number, number][] = [
+      [-0.16, 0.22],
+      [0.16, 0.22],
+      [-0.16, -0.22],
+      [0.16, -0.22],
+    ];
+    for (const [lx, lz] of legCoords) {
+      const leg = new THREE.Group();
+      leg.position.set(lx, 0.34, lz);
+      const limb = new THREE.Mesh(legGeo, darkFace);
+      limb.position.y = -0.16;
+      leg.add(limb);
+      bodyPivot.add(leg);
+      legs.push(leg);
+    }
+
+    head.position.set(0, 0.62, 0.44);
+    const face = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.22, 0.28), darkFace);
+    head.add(face);
+    const woolCap = new THREE.Mesh(new THREE.DodecahedronGeometry(0.14, 0), wool);
+    woolCap.position.set(0, 0.12, -0.02);
+    head.add(woolCap);
+    [-0.14, 0.14].forEach((ex) => {
+      const ear = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.05, 0.08), darkFace);
+      ear.position.set(ex, 0.02, -0.04);
+      head.add(ear);
+    });
+    bodyPivot.add(head);
+  } else if (kind === 'chicken') {
+    // Plump Low-Poly Homestead Chicken
+    addContactShadow(root, 0.26, mats.contactShadow);
+    const feather = new THREE.MeshStandardMaterial({
+      color: '#f2ece1',
+      flatShading: true,
+      roughness: 0.9,
+    });
+    const combMat = new THREE.MeshStandardMaterial({
+      color: '#c93832',
+      flatShading: true,
+      roughness: 0.65,
+    });
+    const beakMat = new THREE.MeshStandardMaterial({
+      color: '#e5a83b',
+      flatShading: true,
+      roughness: 0.6,
+    });
+    customMats.push(feather, combMat, beakMat);
+
+    const torso = new THREE.Mesh(new THREE.DodecahedronGeometry(0.18, 0), feather);
+    torso.scale.set(0.9, 0.95, 1.25);
+    torso.position.set(0, 0.26, 0);
+    bodyPivot.add(torso);
+    const tailFan = new THREE.Mesh(new THREE.ConeGeometry(0.1, 0.22, 5), feather);
+    tailFan.position.set(0, 0.36, -0.2);
+    tailFan.rotation.x = -0.65;
+    bodyPivot.add(tailFan);
+
+    [-0.07, 0.07].forEach((lx) => {
+      const leg = new THREE.Group();
+      leg.position.set(lx, 0.16, 0);
+      const stick = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.16, 0.03), beakMat);
+      stick.position.y = -0.08;
+      leg.add(stick);
+      bodyPivot.add(leg);
+      legs.push(leg);
+    });
+
+    head.position.set(0, 0.42, 0.17);
+    const skull = new THREE.Mesh(new THREE.DodecahedronGeometry(0.1, 0), feather);
+    head.add(skull);
+    const comb = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.08, 0.09), combMat);
+    comb.position.set(0, 0.1, 0);
+    head.add(comb);
+    const beak = new THREE.Mesh(new THREE.ConeGeometry(0.035, 0.09, 4), beakMat);
+    beak.rotation.x = Math.PI / 2;
+    beak.position.set(0, -0.01, 0.11);
+    head.add(beak);
+    bodyPivot.add(head);
   } else {
     // Rabbit
     addContactShadow(root, 0.36, mats.contactShadow);

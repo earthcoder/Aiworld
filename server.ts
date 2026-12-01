@@ -955,10 +955,65 @@ async function createServer() {
       typeof body.brainIntervalSec === 'number' && Number.isFinite(body.brainIntervalSec)
         ? body.brainIntervalSec
         : undefined;
+    const idleSleepEnabled =
+      typeof body.idleSleepEnabled === 'boolean' ? body.idleSleepEnabled : undefined;
+    const batchModeEnabled =
+      typeof body.batchModeEnabled === 'boolean' ? body.batchModeEnabled : undefined;
     const speed =
       typeof body.speed === 'number' && Number.isFinite(body.speed) ? body.speed : undefined;
-    const world = worldSim.updateAdminConfig({ brainPaused, brainIntervalSec, speed });
-    console.log(`[admin] Config updated by ${auth.actor}`, { brainPaused, brainIntervalSec, speed });
+    const world = worldSim.updateAdminConfig({
+      brainPaused,
+      brainIntervalSec,
+      idleSleepEnabled,
+      batchModeEnabled,
+      speed,
+    });
+    console.log(`[admin] Config updated by ${auth.actor}`, {
+      brainPaused,
+      brainIntervalSec,
+      idleSleepEnabled,
+      batchModeEnabled,
+      speed,
+    });
+    return res.json({ ok: true, actor: auth.actor, world });
+  });
+
+  app.post('/api/admin/event', async (req, res) => {
+    const auth = await authorizeAdminRequest(req);
+    if (!auth.ok) {
+      return res.status(auth.status).json({ ok: false, error: auth.error });
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const ALLOWED_EVENTS = new Set([
+      'festival',
+      'wanderer',
+      'bear_sighting',
+      'harvest',
+      'heatwave',
+      'blizzard',
+      'clear',
+    ]);
+    const ALLOWED_SEASONS = new Set(['auto', 'spring', 'summer', 'autumn', 'winter']);
+    const eventKind =
+      typeof body.eventKind === 'string' && ALLOWED_EVENTS.has(body.eventKind)
+        ? (body.eventKind as
+            | 'festival'
+            | 'wanderer'
+            | 'bear_sighting'
+            | 'harvest'
+            | 'heatwave'
+            | 'blizzard'
+            | 'clear')
+        : undefined;
+    const seasonOverride =
+      typeof body.seasonOverride === 'string' && ALLOWED_SEASONS.has(body.seasonOverride)
+        ? (body.seasonOverride as 'auto' | 'spring' | 'summer' | 'autumn' | 'winter')
+        : undefined;
+    if (!eventKind && !seasonOverride) {
+      return res.status(400).json({ ok: false, error: 'Provide a valid eventKind or seasonOverride.' });
+    }
+    const world = worldSim.triggerAdminEvent({ eventKind, seasonOverride });
+    console.log(`[admin] Event/season triggered by ${auth.actor}`, { eventKind, seasonOverride });
     return res.json({ ok: true, actor: auth.actor, world });
   });
 

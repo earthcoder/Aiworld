@@ -123,7 +123,10 @@ export class SettlerBrainService {
   private enabled = false;
   private active = false;
   private paused = false;
-  private intervalSec = 42;
+  private intervalSec = 65;
+  private idleSleepEnabled = true;
+  private batchModeEnabled = true;
+  private observerCount = 0;
   private lastError: string | null = null;
   private totalThoughts = 0;
   private callsToday = 0;
@@ -148,6 +151,18 @@ export class SettlerBrainService {
     }
   }
 
+  public setObserverCount(count: number) {
+    this.observerCount = Math.max(0, Math.floor(count));
+  }
+
+  public isIdleSleeping(): boolean {
+    return this.idleSleepEnabled && this.observerCount <= 0;
+  }
+
+  public isBatchModeEnabled(): boolean {
+    return this.batchModeEnabled;
+  }
+
   public isEnabled(): boolean {
     return this.enabled && this.ai !== null && !this.paused;
   }
@@ -160,7 +175,12 @@ export class SettlerBrainService {
     return this.intervalSec * 1000;
   }
 
-  public setAdminConfig(opts: { paused?: boolean; intervalSec?: number }) {
+  public setAdminConfig(opts: {
+    paused?: boolean;
+    intervalSec?: number;
+    idleSleepEnabled?: boolean;
+    batchModeEnabled?: boolean;
+  }) {
     if (typeof opts.paused === 'boolean') {
       this.paused = opts.paused;
       if (this.paused) {
@@ -169,6 +189,12 @@ export class SettlerBrainService {
     }
     if (typeof opts.intervalSec === 'number' && Number.isFinite(opts.intervalSec)) {
       this.intervalSec = Math.max(15, Math.min(300, Math.round(opts.intervalSec)));
+    }
+    if (typeof opts.idleSleepEnabled === 'boolean') {
+      this.idleSleepEnabled = opts.idleSleepEnabled;
+    }
+    if (typeof opts.batchModeEnabled === 'boolean') {
+      this.batchModeEnabled = opts.batchModeEnabled;
     }
   }
 
@@ -191,11 +217,16 @@ export class SettlerBrainService {
     const estimatedCostUsd =
       (this.totalInputTokens / 1_000_000) * EST_INPUT_USD_PER_M +
       (this.totalOutputTokens / 1_000_000) * EST_OUTPUT_USD_PER_M;
+    const sleeping = this.isIdleSleeping();
     return {
       enabled: this.enabled,
-      active: this.active && !this.paused,
+      active: this.active && !this.paused && !sleeping,
       model: SETTLER_BRAIN_MODEL,
-      lastError: this.paused ? 'AI reflections paused by administrator.' : this.lastError,
+      lastError: this.paused
+        ? 'AI reflections paused by administrator.'
+        : sleeping
+          ? 'AI Saver active — sleeping while 0 viewers are connected.'
+          : this.lastError,
       totalThoughts: this.totalThoughts,
       callsToday,
       totalInputTokens: this.totalInputTokens,
@@ -203,6 +234,9 @@ export class SettlerBrainService {
       estimatedCostUsd: Math.round(estimatedCostUsd * 10000) / 10000,
       intervalSec: this.intervalSec,
       paused: this.paused,
+      idleSleepEnabled: this.idleSleepEnabled,
+      batchModeEnabled: this.batchModeEnabled,
+      idleSleeping: sleeping,
     };
   }
 
@@ -470,6 +504,161 @@ Respond ONLY with JSON matching the schema. Make your thought and optional speec
     } catch (err) {
       this.handleApiError(err);
       return null;
+    }
+  }
+
+  /**
+   * Smart AI Batch Saver: Reflect for up to 4 settlers in ONE compact Gemini request,
+   * dramatically reducing API calls per minute and preventing 429 rate-limit pauses.
+   */
+  public async thinkForSettlerBatch(
+    settlers: SurvivorState[],
+    allSurvivors: SurvivorState[],
+    world: BrainWorldSnapshot
+  ): Promise<Record<string, SettlerThoughtResult>> {
+    const out: Record<string, SettlerThoughtResult> = {};
+    if (!this.ai || !this.isReadyNow() || settlers.length === 0) return out;
+
+    const batch = settlers.slice(0, 4);
+    const anyoneStreaking = allSurvivors.some((p) => p.alive && p.isStreaking);
+    const peerNames = allSurvivors
+      .filter((o) => o.alive)
+      .slice(0, 14)
+      .map((p) => `${p.name}(${p.actionLabel})`)
+      .join(', ');
+
+    const profiles = batch
+      .map((s) => {
+        const isChild = s.lifeStage === 'child';
+        const isBlind = (s.traits ?? []).includes('blind');
+        const limits = [
+          isChild ? 'CHILD(no chop/mine/hunt/build/streak/breakaway)' : '',
+          isBlind ? 'BLIND(no chop/hunt/build)' : '',
+          (s.traits ?? []).includes('frail') ? 'FRAIL(no heavy mine/hunt)' : '',
+        ]
+          .filter(Boolean)
+          .join('; ');
+        const recentMem = (s.memories ?? [])
+          .slice(0, 2)
+          .map((m) => m.summary)
+          .join(' | ');
+        return `[ID=${s.id}] ${describePersonaHeader(s)} | Traits: ${describeTraits(s)}${limits ? ` | Limits: ${limits}` : ''} | Mood:${Math.round(s.needs.mood)} Food:${Math.round(s.needs.hunger)} Warm:${Math.round(s.needs.warmth)} Energy:${Math.round(s.needs.energy)} | Skills F${Math.floor(s.skills.foraging)}/W${Math.floor(s.skills.woodcutting)}/M${Math.floor(s.skills.masonry)}/B${Math.floor(s.skills.architecture)} | Goal: ${s.personalGoal}${s.pendingWhisper ? ` | GUT WHISPER: "${s.pendingWhisper}"` : ''}${recentMem ? ` | Mem: ${recentMem}` : ''}`;
+      })
+      .join('\n');
+
+    const prompt = `You are the independent minds of ${batch.length} autonomous settlers in Hearthvale Valley.
+Day ${world.day} (${(world.season || 'spring').toUpperCase()}), ${world.timeStr} (${world.dayPhaseLabel}), ${world.weather}, ${world.temperatureC}°C${world.activeEventTitle ? `, Event: ${world.activeEventTitle}` : ''}.
+Valley peers right now: ${peerNames || 'none'}.
+ONE RULE: LIVE authentically according to each settler's own skills, traits, physical limits, and personality — NEVER make everyone copy each other!${anyoneStreaking ? ' Someone is already streaking, so nobody else may pick streak.' : ''}
+
+SETTLERS TO REFLECT FOR:
+${profiles}
+
+Return JSON with an "items" array containing EXACTLY one distinct entry per settler ID listed above.`;
+
+    try {
+      const response = await this.ai.models.generateContent({
+        model: SETTLER_BRAIN_MODEL,
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              items: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    settlerId: { type: Type.STRING },
+                    focus: {
+                      type: Type.STRING,
+                      enum: [
+                        'forage',
+                        'chop',
+                        'mine',
+                        'build',
+                        'craft',
+                        'hunt',
+                        'socialize',
+                        'explore',
+                        'rest',
+                        'stoke_fire',
+                        'dance',
+                        'streak',
+                        'dress',
+                        'heckle',
+                        'slack_off',
+                        'celebrate',
+                        'gift',
+                        'steal',
+                        'breakaway',
+                      ],
+                    },
+                    targetPersonName: { type: Type.STRING },
+                    thought: { type: Type.STRING },
+                    speech: { type: Type.STRING },
+                    personalGoal: { type: Type.STRING },
+                    personalityNote: { type: Type.STRING },
+                    memorySummary: { type: Type.STRING },
+                    sentiment: {
+                      type: Type.STRING,
+                      enum: ['positive', 'negative', 'neutral'],
+                    },
+                  },
+                  required: [
+                    'settlerId',
+                    'focus',
+                    'targetPersonName',
+                    'thought',
+                    'speech',
+                    'personalGoal',
+                    'personalityNote',
+                    'memorySummary',
+                    'sentiment',
+                  ],
+                },
+              },
+            },
+            required: ['items'],
+          },
+        },
+      });
+
+      this.recordUsage(response.usageMetadata);
+      const text = response.text;
+      if (!text) return out;
+      const parsed = JSON.parse(text) as { items?: Record<string, unknown>[] };
+      const items = Array.isArray(parsed.items) ? parsed.items : [];
+      for (const item of items) {
+        const sid = String(item.settlerId || '');
+        const match = batch.find((b) => b.id === sid);
+        if (!match) continue;
+        const rawFocus = String(item.focus || '') as BrainFocus;
+        const focus: BrainFocus = VALID_FOCUSES.has(rawFocus) ? rawFocus : 'explore';
+        out[sid] = {
+          focus,
+          targetPersonName: clampText(item.targetPersonName, 24),
+          thought: clampText(item.thought, 120) || match.thought,
+          speech: clampText(item.speech, 95),
+          personalGoal: clampText(item.personalGoal, 90) || match.personalGoal,
+          personalityNote: clampText(item.personalityNote, 140) || match.personalitySummary,
+          memorySummary: clampText(item.memorySummary, 95),
+          sentiment: sanitizeSentiment(item.sentiment),
+        };
+      }
+
+      const appliedCount = Object.keys(out).length;
+      if (appliedCount > 0) {
+        this.active = true;
+        this.lastError = null;
+        this.totalThoughts += appliedCount;
+      }
+      return out;
+    } catch (err) {
+      this.handleApiError(err);
+      return out;
     }
   }
 

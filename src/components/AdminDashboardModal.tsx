@@ -9,6 +9,7 @@ import {
   RefreshCw,
   RotateCcw,
   Shield,
+  Sparkles,
   Upload,
   X,
 } from 'lucide-react';
@@ -18,6 +19,7 @@ interface AdminTelemetry {
   status: string;
   day: number;
   season?: SeasonType;
+  seasonOverride?: SeasonType | null;
   activeWorldEvent?: ActiveWorldEvent | null;
   locationName: string;
   weather: string;
@@ -135,6 +137,8 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const updateConfig = async (patch: {
     brainPaused?: boolean;
     brainIntervalSec?: number;
+    idleSleepEnabled?: boolean;
+    batchModeEnabled?: boolean;
     speed?: number;
   }) => {
     setBusyAction('config');
@@ -160,6 +164,42 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       setNotice('Server settings updated.');
     } catch {
       setError('Network error while updating settings.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const triggerAdminEvent = async (payload: {
+    eventKind?: 'festival' | 'merchant' | 'bear' | 'harvest' | 'heatwave' | 'blizzard' | 'clear';
+    seasonOverride?: SeasonType | 'auto';
+  }) => {
+    setBusyAction('event');
+    setError(null);
+    setNotice(null);
+    try {
+      const headers = await buildHeaders();
+      const res = await fetch('/api/admin/event', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        setError(data?.error || 'Failed to trigger world event.');
+        return;
+      }
+      setTelemetry(data.world as AdminTelemetry);
+      setNotice(
+        payload.seasonOverride
+          ? payload.seasonOverride === 'auto'
+            ? 'Season returned to natural calendar progression.'
+            : `Valley season switched to ${payload.seasonOverride}.`
+          : payload.eventKind === 'clear'
+            ? 'Active valley event cleared.'
+            : `Triggered ${payload.eventKind} event across Hearthvale Valley.`
+      );
+    } catch {
+      setError('Network error while triggering event.');
     } finally {
       setBusyAction(null);
     }
@@ -486,6 +526,63 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                   </div>
                 </div>
 
+                {/* AI Cost & Rate-Limit Saver Toggles */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-[#f3f1ea]/8">
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() =>
+                      void updateConfig({
+                        idleSleepEnabled: !(telemetry.brain.idleSleepEnabled ?? true),
+                      })
+                    }
+                    className={`min-h-[42px] px-3 py-2 rounded-xl text-left border transition-colors cursor-pointer ${
+                      (telemetry.brain.idleSleepEnabled ?? true)
+                        ? 'bg-[#1a2b22] border-[#56b870]/40 text-[#b7ecc6]'
+                        : 'bg-[#222825] border-[#f3f1ea]/12 text-[#b8b5a9]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 font-semibold text-xs">
+                      <span>Idle Sleep (0 Viewers)</span>
+                      <span className="font-mono text-[10px]">
+                        {(telemetry.brain.idleSleepEnabled ?? true)
+                          ? telemetry.brain.idleSleeping
+                            ? 'SLEEPING'
+                            : 'ON'
+                          : 'OFF'}
+                      </span>
+                    </div>
+                    <div className="text-[10px] opacity-80 mt-0.5">
+                      Pauses Gemini calls when nobody is watching
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() =>
+                      void updateConfig({
+                        batchModeEnabled: !(telemetry.brain.batchModeEnabled ?? true),
+                      })
+                    }
+                    className={`min-h-[42px] px-3 py-2 rounded-xl text-left border transition-colors cursor-pointer ${
+                      (telemetry.brain.batchModeEnabled ?? true)
+                        ? 'bg-[#1a2b22] border-[#56b870]/40 text-[#b7ecc6]'
+                        : 'bg-[#222825] border-[#f3f1ea]/12 text-[#b8b5a9]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 font-semibold text-xs">
+                      <span>Batch Thoughts (4x Saver)</span>
+                      <span className="font-mono text-[10px]">
+                        {(telemetry.brain.batchModeEnabled ?? true) ? 'ON' : 'OFF'}
+                      </span>
+                    </div>
+                    <div className="text-[10px] opacity-80 mt-0.5">
+                      Combines up to 4 settlers per Gemini request
+                    </div>
+                  </button>
+                </div>
+
                 {telemetry.brain.lastError && (
                   <div className="text-[11px] text-[#e7c58a] bg-[#241d15] border border-[#e5a94c]/25 rounded-lg px-3 py-2">
                     Last AI status note: {telemetry.brain.lastError}
@@ -493,7 +590,79 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                 )}
               </div>
 
-              {/* Section 3: Backup & Restore */}
+              {/* Section 3: World Events & Season Preview */}
+              <div className="rounded-xl bg-[#1a201d] border border-[#f3f1ea]/10 p-4 space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-semibold text-sm text-[#f7f4ec]">
+                    <Sparkles className="w-4 h-4 text-[#e5b869]" />
+                    <span>World Events &amp; Season Control</span>
+                  </div>
+                  {telemetry.activeWorldEvent && (
+                    <span className="text-[11px] text-[#f2d07b] font-medium">
+                      Active: {telemetry.activeWorldEvent.title}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  {(
+                    [
+                      { id: 'festival', label: 'Festival' },
+                      { id: 'merchant', label: 'Merchant' },
+                      { id: 'harvest', label: 'Bountiful Harvest' },
+                      { id: 'bear', label: 'Grizzly Bear' },
+                      { id: 'heatwave', label: 'Heatwave' },
+                      { id: 'blizzard', label: 'Blizzard' },
+                      { id: 'clear', label: 'Clear Event' },
+                    ] as const
+                  ).map((ev) => (
+                    <button
+                      key={ev.id}
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => void triggerAdminEvent({ eventKind: ev.id })}
+                      className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                        ev.id === 'clear'
+                          ? 'bg-[#2a2524] hover:bg-[#3a312f] text-[#e5c2bd]'
+                          : 'bg-[#242c28] hover:bg-[#313d37] text-[#ebe7dc]'
+                      }`}
+                    >
+                      {ev.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="pt-2 border-t border-[#f3f1ea]/8 space-y-1.5">
+                  <div className="text-[11px] text-[#b8b5a9]">
+                    Season Override ({telemetry.seasonOverride ? `Locked: ${telemetry.seasonOverride}` : `Auto: ${telemetry.season || 'spring'}`})
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(['auto', 'spring', 'summer', 'autumn', 'winter'] as const).map((sKey) => {
+                      const active =
+                        sKey === 'auto'
+                          ? !telemetry.seasonOverride
+                          : telemetry.seasonOverride === sKey;
+                      return (
+                        <button
+                          key={sKey}
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() => void triggerAdminEvent({ seasonOverride: sKey })}
+                          className={`min-h-[34px] px-3 py-1 rounded-lg text-xs capitalize font-medium transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-[#e5a94c] text-[#171510] font-semibold'
+                              : 'bg-[#222925] hover:bg-[#2d3631] text-[#d4d0c5]'
+                          }`}
+                        >
+                          {sKey}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Section 4: Backup & Restore */}
               <div className="rounded-xl bg-[#1a201d] border border-[#f3f1ea]/10 p-4 space-y-3">
                 <div className="font-semibold text-sm text-[#f7f4ec]">World Save Backup & Restore</div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

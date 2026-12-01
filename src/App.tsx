@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { AdminDashboardModal } from './components/AdminDashboardModal';
+import { FamilyTreeModal } from './components/FamilyTreeModal';
+import { GazetteModal } from './components/GazetteModal';
 import { HudOverlay } from './components/HudOverlay';
 import { PlayerZoneModal } from './components/PlayerZoneModal';
 import { TitleOverlay } from './components/TitleOverlay';
@@ -35,6 +37,8 @@ export default function App() {
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true
   );
   const [showPlayerModal, setShowPlayerModal] = useState(false);
+  const [showGazetteModal, setShowGazetteModal] = useState(false);
+  const [showFamilyTreeModal, setShowFamilyTreeModal] = useState(false);
   const [showAdminModal, setShowAdminModal] = useState(() => checkAdminUrlRoute());
   const [webglLost, setWebglLost] = useState(false);
 
@@ -194,16 +198,20 @@ export default function App() {
       }
 
       if (e.code === 'Escape') {
-        if (showAdminModal) {
+        if (hud.cinematicMode) {
+          engine.setCinematicMode(false);
+        } else if (showAdminModal) {
           setShowAdminModal(false);
+        } else if (showGazetteModal) {
+          setShowGazetteModal(false);
+        } else if (showFamilyTreeModal) {
+          setShowFamilyTreeModal(false);
         } else if (hud.placementMode !== 'none') {
           engine.cancelPlacementMode();
         } else if (showPlayerModal) {
           setShowPlayerModal(false);
         } else if (hud.inspected) {
           engine.clearInspect();
-        } else {
-          engine.togglePause();
         }
         return;
       }
@@ -231,10 +239,6 @@ export default function App() {
           break;
         case '7':
           engine.setTool('meteor');
-          break;
-        case ' ':
-          e.preventDefault();
-          engine.setSpeed(hud.speed === 0 ? 1 : 0);
           break;
         case 'h':
           setDockHidden((prev) => !prev);
@@ -265,11 +269,10 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hud, showPlayerModal, showAdminModal]);
+  }, [hud, showPlayerModal, showAdminModal, showGazetteModal, showFamilyTreeModal]);
 
   const handleSelectTool = (tool: GodTool) => engineRef.current?.setTool(tool);
   const handleSelectWeather = (mode: WeatherMode) => engineRef.current?.setWeatherMode(mode);
-  const handleSetSpeed = (spd: number) => engineRef.current?.setSpeed(spd);
 
   const handleSignIn = async (): Promise<boolean> => {
     setAuthBusy(true);
@@ -430,16 +433,18 @@ export default function App() {
             setActionFeedback(null);
             setShowPlayerModal((v) => !v);
           }}
+          onOpenGazette={() => setShowGazetteModal(true)}
+          onOpenFamilyTree={() => setShowFamilyTreeModal(true)}
           onSelectSurvivor={(id) => engineRef.current?.selectSurvivor(id, true)}
           onCycleSurvivor={(delta) => engineRef.current?.cycleSurvivor(delta)}
           onFocusPosition={(x, z) => engineRef.current?.focusCameraAt(x, z)}
           onCancelPlacement={() => engineRef.current?.cancelPlacementMode()}
           onSelectTool={handleSelectTool}
           onSelectWeather={handleSelectWeather}
-          onSetSpeed={handleSetSpeed}
           onToggleFollow={() => engineRef.current?.toggleFollow()}
+          onToggleCinematic={() => engineRef.current?.toggleCinematicMode()}
           onToggleMute={() => engineRef.current?.toggleMute()}
-          onResume={() => engineRef.current?.setPaused(false)}
+          onSetVolume={(vol) => engineRef.current?.setVolume(vol)}
           onReincarnate={() => engineRef.current?.reincarnateSurvivor()}
           onCloseInspect={() => engineRef.current?.clearInspect()}
           onRequestThought={(id) => engineRef.current?.requestSettlerThought(id)}
@@ -457,6 +462,28 @@ export default function App() {
               : Promise.resolve({ ok: false, message: 'World not ready' })
           }
           onToggleLocationLock={(locked) => engineRef.current?.setLocationLocked(locked)}
+        />
+      )}
+
+      {hud && hud.phase !== 'title' && showGazetteModal && (
+        <GazetteModal
+          issues={hud.gazette ?? []}
+          chronicle={hud.chronicle}
+          currentDay={hud.day}
+          currentSeason={hud.season}
+          populationCount={hud.survivorsSummary.filter((s) => s.alive).length}
+          structuresBuilt={hud.settlement.completedStructures}
+          onClose={() => setShowGazetteModal(false)}
+        />
+      )}
+
+      {hud && hud.phase !== 'title' && showFamilyTreeModal && (
+        <FamilyTreeModal
+          survivors={hud.survivorsSummary}
+          homeZones={hud.homeZones}
+          selectedSurvivorId={hud.selectedSurvivorId}
+          onSelectSurvivor={(id) => engineRef.current?.selectSurvivor(id, true)}
+          onClose={() => setShowFamilyTreeModal(false)}
         />
       )}
 

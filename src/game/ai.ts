@@ -1,6 +1,7 @@
 import {
   computeWaterBypassWaypoint,
   findNearestWalkableSpot,
+  getRiverCenterX,
   isInWater,
   isNearFord,
   isWalkable,
@@ -798,6 +799,10 @@ function pickNextStructureToBuild(
   if (countOf('shrine') === 0 && !ctx.structures.some((st) => st.kind === 'shrine')) {
     add('shrine', hasTrait(s, 'charismatic') || hasTrait(s, 'kind_hearted') ? 4 : 1.4);
   }
+  const existingBridges = ctx.structures.filter((st) => st.kind === 'bridge').length;
+  if (existingBridges < 2 && (s.skills.woodcutting >= 3 || s.skills.architecture >= 3 || hasTrait(s, 'master_builder'))) {
+    add('bridge', hasTrait(s, 'master_builder') ? 5 : 2.6);
+  }
   if (
     countOf('grandhall') === 0 &&
     !ctx.structures.some((st) => st.kind === 'grandhall') &&
@@ -948,6 +953,20 @@ function findBuildSite(
   ctx: AIWorldContext,
   hhStructures: WorldStructure[]
 ): { x: number; z: number; rotation: number } | null {
+  if (kind === 'bridge') {
+    const fordZs = [-17, 12];
+    for (const fz of fordZs) {
+      const rx = getRiverCenterX(fz);
+      const alreadyBridged = ctx.structures.some(
+        (st) => st.kind === 'bridge' && Math.hypot(st.x - rx, st.z - fz) < 5
+      );
+      if (!alreadyBridged) {
+        return { x: rx, z: fz, rotation: 0 };
+      }
+    }
+    return null;
+  }
+
   const bp = STRUCTURE_BLUEPRINTS[kind];
   const campfire = hhStructures.find((s) => s.kind === 'campfire');
   const anchorX = campfire ? campfire.x : ctx.survivor.homeX;
@@ -1632,6 +1651,68 @@ export function stepWildlifeAI(
           nearestHuman.thought = 'Met a mysterious Traveling Merchant who gifted provisions and ore!';
         }
       }
+    } else if (animal.kind === 'dog') {
+      // Tameable valley dogs befriend passersby & faithfully accompany their owner!
+      const owner = animal.ownerId
+        ? survivors.find((s) => s.id === animal.ownerId && s.alive)
+        : null;
+      if (owner) {
+        const dOwner = dist2D(animal.x, animal.z, owner.x, owner.z);
+        if (dOwner > 3.2) {
+          animal.state = 'wandering';
+          const angle = owner.facing + Math.PI * 0.65;
+          const tx = owner.x + Math.cos(angle) * 1.9;
+          const tz = owner.z + Math.sin(angle) * 1.9;
+          if (isWalkable(tx, tz)) {
+            animal.targetX = tx;
+            animal.targetZ = tz;
+          } else {
+            animal.targetX = owner.x;
+            animal.targetZ = owner.z;
+          }
+          animal.stateTimer = 4;
+        } else {
+          // Being near their loyal camp dog gently warms the settler's mood
+          owner.needs.mood = Math.min(100, owner.needs.mood + simDt * 0.12);
+          if (animal.state !== 'grazing' && Math.random() < 0.08) {
+            animal.state = 'grazing';
+            animal.stateTimer = 5;
+          }
+        }
+      } else {
+        animal.ownerId = null;
+        // Stray valley dog can be befriended by a nearby settler who doesn't already have a dog
+        if (nearestHuman && nearestHumanDist < 3.4) {
+          const alreadyHasDog = wildlife.some(
+            (w) => w.alive && w.kind === 'dog' && w.ownerId === nearestHuman!.id
+          );
+          if (!alreadyHasDog) {
+            const dogNames = ['Bramble', 'Rusty', 'Pip', 'Clover', 'Scout', 'Barnaby', 'Maple', 'Biscuit'];
+            const chosenName =
+              animal.petName || dogNames[Math.floor(Math.random() * dogNames.length)];
+            animal.ownerId = nearestHuman.id;
+            animal.petName = chosenName;
+            nearestHuman.needs.mood = Math.min(100, nearestHuman.needs.mood + 16);
+            if (!isOfflineCatchup) {
+              setSpeech(nearestHuman, `Come on ${chosenName}, you're part of the camp now!`, 14);
+              nearestHuman.thought = `Befriended a loyal valley dog and named them ${chosenName}!`;
+            }
+          }
+        }
+      }
+    } else if (animal.kind === 'sheep' || animal.kind === 'chicken') {
+      // Gentle homestead livestock stay near meadows/cottages and offer fresh eggs or cozy wool
+      if (nearestHuman && nearestHumanDist < 2.8 && nearestHuman.socialCooldown <= 0 && !isOfflineCatchup) {
+        if (animal.kind === 'chicken') {
+          nearestHuman.inventory.food += 1;
+          nearestHuman.needs.mood = Math.min(100, nearestHuman.needs.mood + 4);
+          nearestHuman.socialCooldown = 210;
+        } else {
+          nearestHuman.needs.warmth = Math.min(100, nearestHuman.needs.warmth + 6);
+          nearestHuman.needs.mood = Math.min(100, nearestHuman.needs.mood + 5);
+          nearestHuman.socialCooldown = 210;
+        }
+      }
     }
 
     const dist = dist2D(animal.x, animal.z, animal.targetX, animal.targetZ);
@@ -1653,11 +1734,19 @@ export function stepWildlifeAI(
                   : 1.45
               : animal.kind === 'wanderer'
                 ? 1.95
-                : animal.state === 'stalking'
-                  ? 2.8
-                  : animal.state === 'fleeing'
-                    ? 4.4
-                    : 2.1;
+                : animal.kind === 'dog'
+                  ? animal.ownerId
+                    ? 3.3
+                    : 2.2
+                  : animal.kind === 'sheep'
+                    ? 1.15
+                    : animal.kind === 'chicken'
+                      ? 1.4
+                      : animal.state === 'stalking'
+                        ? 2.8
+                        : animal.state === 'fleeing'
+                          ? 4.4
+                          : 2.1;
 
       const step = Math.min(dist, speed * simDt);
       const dx = (animal.targetX - animal.x) / dist;
